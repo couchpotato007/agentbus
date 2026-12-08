@@ -1,0 +1,170 @@
+# agentbus
+
+A host daemon that lets an orchestrator agent (Claude Code) start, message and
+supervise worker agents (opencode, …) that run in jailed-agents / jail.nix
+sandboxes, and lets workers ask the orchestrator questions without ever
+leaving their sandbox.
+
+```
+ host                                   sandboxes (bubblewrap)
+ ─────────────────────────────────────  ─────────────────────────────────────
+ agentbus serve                         jailed-claude-code
+   $XDG_RUNTIME_DIR/agentbus/             /run/agentbus/bus.sock ← orchestrator/
+     orchestrator/bus.sock  ◀──────────── agentbus mcp orchestrator (MCP stdio)
+     w-1/bus.sock           ◀───┐         Stop hook: agentbus stop-hook
+     w-2/bus.sock               │
+   <work_root>/T-1-w-1/  (clone) │       opencode-worker   (cwd = T-1-w-1/)
+                                 └─────── /run/agentbus/bus.sock ← w-1/
+                                          agentbus run -adapter opencode
+                                            └ opencode run --session … (per turn)
+                                                └ agentbus mcp worker
+```
+
+* **Identity is the listener.** Each agent has its own socket in its own
+  directory; the daemon knows who is calling from which socket accepted the
+  connection. Requests carry no id or token. A sandbox gets only its own
+  directory bound at `/run/agentbus`.
+* **Protocol:** one JSON request and one JSON response per connection
+  (`{"op":…,"args":{…}}` → `{"ok":true,"result":…}`), at most 1 MiB each.
+  Unknown fields in `args` are rejected.
+
+## Operations
+
+| op | role | |
+|---|---|---|
+| `spawn_worker(profile, ticket, task?)` | orchestrator | clone + start the profile's jail; `task` is the first message |
+| `send(worker_id, text)` | orchestrator | becomes the worker's next turn |
+| `answer(question_id, text)` | orchestrator | delivered as the asking worker's next turn |
+| `wait_events(timeout_s)` | orchestrator | long-poll; returns and consumes events |
+| `pending` | orchestrator | count + one-line summaries, non-consuming |
+| `list_workers`, `stop_worker(worker_id)` | orchestrator | |
+| `ask_orchestrator(question)` | worker | returns a `question_id` at once: end the turn, the answer is the next message |
+| `report(status, text)`, `done(summary)` | worker | |
+| `next_message(timeout_s)` | worker | used by the runner |
+
+Events: `question`, `progress`, `done`, `exited`, `timeout`, always as data:
+`{"seq":3,"from":"w-1","type":"question","id":1,"text":"…"}`.
+
+CLI (inside a sandbox, uses `$AGENTBUS_SOCK`): `agentbus spawn|send|answer|wait|pending|workers|stop|ask|report|done|next`.
+
+## Checks on `done`
+
+On `done`, the **daemon** runs the profile's `checks` (argv, no shell, with a
+timeout) and `git diff --stat <spawn commit>` plus the list of untracked files,
+then emits the `done` event with its own `report`. The worker's summary is
+passed along as `text` only. Everything runs through the profile's
+`check_wrapper`, a jail without network: the checkout and its `.git/config`
+are worker-controlled, so neither tests nor git may run on the host.
+
+## Use it in your devShell
+
+Everything comes from your project's flake: the daemon config (profiles,
+checks, limits) is compiled into `agentbus`, and the orchestrator gets its MCP
+server and Stop hook through command-line flags. There is no config file on
+your machine and nothing to copy into the project. agentbus packages no agent:
+you build the jails with jailed-agents and decide their packages and permissions.
+
+```nix
+{
+  inputs = {
+    agentbus.url = "github:you/agentbus";             # or path:/…/agentbus
+    nixpkgs.follows = "agentbus/nixpkgs";
+    jailed-agents.follows = "agentbus/jailed-agents"; # same jail.nix as ab.*JailOptions
+  };
+
+  outputs = { nixpkgs, agentbus, jailed-agents, ... }: let
+    system = "x86_64-linux";
+    pkgs = nixpkgs.legacyPackages.${system};
+    ab = agentbus.lib.${system};
+    ja = jailed-agents.lib.${system};
+
+    # Worker: your opencode jail with the agentbus runner as entry point.
+    opencode-worker = ja.makeJailedOpencode {
+      name = "opencode-worker";
+      pkg = ab.opencodeRunner;     # or ab.mkOpencodeRunner { args = [ "--auto" "--model" "…" ]; }
+      extraPkgs = [ pkgs.go ];     # what the worker may use
+      extraJailOptions = ab.workerJailOptions;
+      # baseJailOptions = …;       # e.g. without network
+    };
+  in {
+    devShells.${system}.default = pkgs.mkShell {
+      packages = [
+        # host: `agentbus serve`, with this config compiled in
+        (ab.mkAgentbus {
+          profiles.opencode = {
+            wrapper = opencode-worker;
+            checks = [ [ "nix" "flake" "check" ] ];  # run by the daemon in ab.agentbus-check
+          };
+          limits = { max_workers = 4; answer_timeout_s = 1800; };
+        })
+
+        ab.agentbus-check   # to export worker results (see below)
+
+        # orchestrator: your jailed Claude with the bus
+        (ja.makeJailedClaudeCode {
+          pkg = ab.claudeOrchestrator;               # claude + agentbus MCP + Stop hook
+          extraReadwriteDirs = [ "~/.claude" ];
+          extraJailOptions = ab.orchestratorJailOptions;
+        })
+      ];
+    };
+  };
+}
+```
+
+Then, in the project root:
+
+```sh
+nix develop
+agentbus serve &        # host side; start it before Claude (the jail binds its socket dir)
+jailed-claude-code
+```
+
+and ask Claude, e.g. *"Spawn an opencode worker for ticket T-1: add a --version
+flag. Answer its questions and review the done report."* The worker clones
+the directory `agentbus serve` runs in to
+`$XDG_DATA_HOME/agentbus/work/T-1-w-1` on branch `agentbus/T-1-w-1`. To take
+the result into your repo without running git in the worker's checkout on the host:
+
+```sh
+cd ~/.local/share/agentbus/work/T-1-w-1
+agentbus-check git bundle create - agentbus/T-1-w-1 > /tmp/T-1.bundle
+cd - && git fetch /tmp/T-1.bundle agentbus/T-1-w-1:review/T-1
+```
+
+| `ab.…` | |
+|---|---|
+| `mkAgentbus { profiles, limits }` | `agentbus` with the daemon config compiled in. `profiles.<name> = { wrapper; checks ? []; check_wrapper ? agentbus-check; repo ? dir of serve }` |
+| `workerJailOptions` | `$AGENTBUS_HOST_DIR` (set by the daemon) → `/run/agentbus`, `AGENTBUS_SOCK` |
+| `orchestratorJailOptions` | `$XDG_RUNTIME_DIR/agentbus/orchestrator` → `/run/agentbus`, `AGENTBUS_SOCK` |
+| `opencodeRunner`, `mkOpencodeRunner { opencode, args }` | worker entry: `agentbus run` + opencode with `agentbus mcp worker` registered |
+| `claudeOrchestrator`, `mkClaudeOrchestrator { claude }` | Claude Code with `--mcp-config` (agentbus) and `--settings` (Stop hook) |
+| `agentbus-check` | default check jail: no network, nix daemon access (flake inputs must be in the store) |
+| `agentbus` | the plain binary (no daemon config) |
+
+Limits (defaults): `max_workers` 8, `max_queue` 256, `max_wait_s` 600,
+`answer_timeout_s` 1800, `check_timeout_s` 1800.
+
+## Build (this repo)
+
+```sh
+nix flake check   # go test + go vet
+nix build         # agentbus with an example opencode profile (packages.opencode-worker)
+```
+
+## Security invariants (and their tests)
+
+| invariant | test |
+|---|---|
+| no op runs a command or host path from the request; unknown ops/fields rejected | `daemon/TestPolicy`, `TestSpawnRejects` |
+| `spawn_worker` takes only configured profiles; executables must be under `/nix/store` | `TestSpawnRejects`, `config/TestLoadAndValidate` |
+| checkouts only by the daemon, path/branch from ticket + worker id | `TestSpawnLifecycle` |
+| workers cannot `spawn_worker`/`send`/`stop_worker`/… | `TestPolicy`, `TestStopWorker` |
+| identity from the listener; spoofed `from` rejected | `TestIdentityFromListener`, `mcp/TestPolicyEnforcedByDaemon` |
+| a sandbox reaches only its own socket | `TestSandboxSeesOnlyOwnSocket` (real bwrap; skipped without it) |
+| socket dirs 0700, sockets 0600 | `TestPermissions` |
+| limits: workers, queue length, 1 MiB messages, 512 KiB texts, long-poll cap, answer and check timeouts | `TestLimits`, `TestOversizeRequest`, `TestSizeLimits`, `TestAnswerTimeout`, `TestDoneRunsChecks` |
+| checks and git run in the check jail, worker claims ignored | `TestDoneRunsChecks` |
+
+Caveats: the worker jail shares opencode's config/state dirs with the host
+(as jailed-agents' opencode jail does), and has network by default.

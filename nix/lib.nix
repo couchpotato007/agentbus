@@ -1,0 +1,146 @@
+# What a consuming flake uses (inputs.agentbus.lib.${system}):
+#
+#   agentbus                  the binary (put it into jails via extraPkgs)
+#   mkAgentbus { profiles, limits }
+#                             agentbus with a daemon config baked in: run `agentbus serve`
+#   orchestratorJailOptions   for your jailed Claude: orchestrator socket dir → /run/agentbus
+#   workerJailOptions         for a worker jail: $AGENTBUS_HOST_DIR → /run/agentbus
+#   claudeOrchestrator, mkClaudeOrchestrator { claude }
+#                             pkg for your jailed Claude: agentbus MCP + Stop hook via flags
+#   opencodeRunner, mkOpencodeRunner { opencode, args }
+#                             entry for a worker jail: drives opencode turn by turn
+#   agentbus-check            default check jail (no network)
+#
+# The worker jails themselves are yours, e.g. jailed-agents' makeJailedOpencode
+# with pkg = opencodeRunner: you choose packages and permissions.
+{
+  pkgs,
+  jailed, # jailed-agents.lib.${system}
+  defaultOpencode, # default for mkOpencodeRunner
+  defaultClaude, # default for mkClaudeOrchestrator
+  src,
+}: let
+  inherit (pkgs) lib;
+  jc = jailed.internals.jail.combinators;
+
+  agentbus = pkgs.buildGoModule {
+    pname = "agentbus";
+    version = "0.1.0";
+    inherit src;
+    # Third-party modules are vendored in ./vendor.
+    vendorHash = null;
+    subPackages = ["cmd/agentbus"];
+    # The daemon clones worker checkouts with a pinned git, not whatever is on PATH.
+    ldflags = ["-X agentbus/internal/workspace.gitBin=${pkgs.git}/bin/git"];
+    nativeCheckInputs = [pkgs.git];
+    meta.mainProgram = "agentbus";
+  };
+
+  # Binds one agent's socket directory (never its parent) at /run/agentbus.
+  # `dir` is a shell expression, evaluated on the host when the jail starts.
+  busPerms = dir:
+    with jc; [
+      (rw-bind (noescape "\"${dir}\"") "/run/agentbus")
+      (set-env "AGENTBUS_SOCK" "/run/agentbus/bus.sock")
+    ];
+
+  # Runs inside a worker jail: `agentbus run` feeds each message to one
+  # `opencode run --session … --format json` turn; opencode reaches the bus
+  # through `agentbus mcp worker`. `args` go to every `opencode run` (e.g. --model).
+  mkOpencodeRunner = {
+    opencode ? defaultOpencode,
+    args ? ["--auto"],
+  }:
+    pkgs.writeShellApplication {
+      name = "agentbus-opencode-runner";
+      runtimeInputs = [agentbus opencode];
+      text = ''
+        export OPENCODE_CONFIG_CONTENT=${lib.escapeShellArg (builtins.toJSON {
+          mcp.agentbus = {
+            type = "local";
+            command = ["agentbus" "mcp" "worker"];
+            environment.AGENTBUS_SOCK = "/run/agentbus/bus.sock";
+          };
+        })}
+        exec agentbus run -adapter opencode -- opencode run ${lib.escapeShellArgs args}
+      '';
+    };
+
+  # Runs its arguments with cwd = the checkout, without network; the daemon
+  # runs profile checks and git through it. enableNix allows `nix flake check`
+  # (flake inputs must already be in the store).
+  agentbus-check = jailed.makeJailedAgent {
+    name = "agentbus-check";
+    pkg = pkgs.writeShellApplication {
+      name = "agentbus-check-entry";
+      text = ''exec "$@"'';
+    };
+    configPaths = [];
+    enableNix = true;
+    baseJailOptions = with jc; [time-zone no-new-session];
+  };
+
+  # agentbus with a daemon config baked in (AGENTBUS_CONFIG).
+  # profiles.<name> = { wrapper (drv); check_wrapper ? agentbus-check; checks ? []; repo ? daemon cwd }
+  # agentbus with the daemon config compiled in (no flag, env var or file
+  # from the user: `agentbus serve` behaves the same on every machine).
+  # profiles.<name> = { wrapper (drv); check_wrapper ? agentbus-check; checks ? []; repo ? dir `serve` runs in }
+  mkAgentbus = {
+    profiles,
+    limits ? {},
+  }: let
+    config = pkgs.writeText "agentbus.json" (builtins.toJSON ({
+        profiles = lib.mapAttrs (_: p:
+          {
+            wrapper = lib.getExe p.wrapper;
+            check_wrapper = lib.getExe (p.check_wrapper or agentbus-check);
+            checks = p.checks or [];
+          }
+          // lib.optionalAttrs (p ? repo) {inherit (p) repo;})
+        profiles;
+      }
+      // lib.optionalAttrs (limits != {}) {inherit limits;}));
+  in
+    agentbus.overrideAttrs (old: {
+      ldflags = old.ldflags ++ ["-X main.configPath=${config}"];
+      doCheck = false; # same code as `agentbus`, whose tests already ran
+      passthru = (old.passthru or {}) // {inherit config;};
+    });
+
+  # Claude Code for the orchestrator jail: the agentbus MCP server and the
+  # Stop hook are passed as flags, so the project needs no .mcp.json or
+  # .claude/settings.json for them. Use as makeJailedClaudeCode's `pkg`.
+  mkClaudeOrchestrator = {claude ? defaultClaude}: let
+    ab = lib.getExe agentbus;
+    mcp = pkgs.writeText "agentbus-mcp.json" (builtins.toJSON {
+      mcpServers.agentbus = {
+        command = ab;
+        args = ["mcp" "orchestrator"];
+        timeout = 900000; # ms; wait_events long-polls
+      };
+    });
+    settings = pkgs.writeText "agentbus-settings.json" (builtins.toJSON {
+      hooks.Stop = [
+        {
+          hooks = [
+            {
+              type = "command";
+              command = "${ab} stop-hook";
+              timeout = 10;
+            }
+          ];
+        }
+      ];
+    });
+  in
+    pkgs.writeShellApplication {
+      name = "claude";
+      text = ''exec ${lib.getExe claude} --mcp-config ${mcp} --settings ${settings} "$@"'';
+    };
+in {
+  inherit agentbus mkAgentbus mkOpencodeRunner mkClaudeOrchestrator agentbus-check;
+  opencodeRunner = mkOpencodeRunner {};
+  claudeOrchestrator = mkClaudeOrchestrator {};
+  orchestratorJailOptions = busPerms "$XDG_RUNTIME_DIR/agentbus/orchestrator";
+  workerJailOptions = busPerms "$AGENTBUS_HOST_DIR";
+}

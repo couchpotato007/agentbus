@@ -1,0 +1,98 @@
+{
+  inputs = {
+    nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
+    jailed-agents.url = "github:andersonjoseph/jailed-agents";
+    # Reuse the agent packages jailed-agents is pinned to (opencode for the worker jail).
+    llm-agents.follows = "jailed-agents/llm-agents";
+    flake-parts.url = "github:hercules-ci/flake-parts";
+  };
+
+  outputs = inputs: let
+    systems = ["x86_64-linux" "aarch64-linux"];
+    libFor = system:
+      import ./nix/lib.nix {
+        pkgs = inputs.nixpkgs.legacyPackages.${system};
+        jailed = inputs.jailed-agents.lib.${system};
+        defaultOpencode = inputs.llm-agents.packages.${system}.opencode;
+        defaultClaude = inputs.llm-agents.packages.${system}.claude-code;
+        src = ./.;
+      };
+  in
+    inputs.flake-parts.lib.mkFlake {inherit inputs;} {
+      inherit systems;
+
+      # For consuming flakes: inputs.agentbus.lib.${system}.{agentbus, orchestratorJailOptions, mkAgentbus, …}
+      flake.lib = inputs.nixpkgs.lib.genAttrs systems libFor;
+
+      perSystem = {
+        pkgs,
+        system,
+        ...
+      }: let
+        ab = libFor system;
+
+        # Re-runs the build phase with a Go command instead of building the binary.
+        goCheck = name: command:
+          ab.agentbus.overrideAttrs (old: {
+            pname = "agentbus-${name}";
+            nativeBuildInputs = old.nativeBuildInputs ++ [pkgs.git];
+            doCheck = false;
+            buildPhase = command;
+            installPhase = "touch $out";
+            fixupPhase = ":";
+          });
+        devTools = [pkgs.go pkgs.gopls pkgs.golangci-lint];
+        ja = inputs.jailed-agents.lib.${system};
+
+        # The setup from the README, used for developing agentbus itself.
+        # Worker: jailed-agents' opencode jail (its config paths, packages,
+        # network) with the agentbus runner as entry and the worker socket bound.
+        opencode-worker = ja.makeJailedOpencode {
+          name = "opencode-worker";
+          pkg = ab.opencodeRunner;
+          extraPkgs = devTools;
+          env.CGO_ENABLED = "0"; # no C compiler in the jail
+          extraJailOptions = ab.workerJailOptions;
+        };
+
+        # Host side: `agentbus serve` with this profile compiled in.
+        agentbus-serve = ab.mkAgentbus {
+          profiles.opencode = {
+            wrapper = opencode-worker;
+            checks = [["nix" "flake" "check"]];
+          };
+        };
+      in {
+        packages = {
+          default = agentbus-serve;
+          inherit (ab) agentbus agentbus-check;
+          inherit opencode-worker;
+        };
+
+        checks = {
+          go-test = goCheck "go-test" "go test ./...";
+          go-vet = goCheck "go-vet" "go vet ./...";
+        };
+
+        # Start `agentbus serve` in the repo root first, then `jailed-claude-code`.
+        devShells.default = pkgs.mkShell {
+          packages =
+            devTools
+            ++ [
+              pkgs.bubblewrap
+              agentbus-serve
+              ab.agentbus-check
+              (ja.makeJailedClaudeCode {
+                pkg = ab.claudeOrchestrator; # claude + agentbus MCP + Stop hook
+                extraPkgs = devTools ++ [ab.agentbus];
+                extraReadwriteDirs = ["~/.claude"];
+                env.CGO_ENABLED = "0";
+                # Lets the jailed session run `nix build` / `nix flake check` via the daemon.
+                enableNix = true;
+                extraJailOptions = ab.orchestratorJailOptions;
+              })
+            ];
+        };
+      };
+    };
+}
