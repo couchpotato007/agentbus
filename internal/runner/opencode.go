@@ -167,26 +167,35 @@ func (o *Opencode) Send(ctx context.Context, text string) error {
 	o.cur = c
 	o.mu.Unlock()
 	go func() {
-		res := parseOpencodeJSON(out)
+		// The first turn creates the session: publish it at once, so a TUI
+		// (agentbus attach, a pane) can follow the turn while it runs.
+		res := parseOpencodeJSON(out, o.learnSession)
 		err := c.Wait()
 		o.mu.Lock()
 		o.cur = nil
-		learned := o.session == "" && res.session != ""
-		if learned {
-			o.session = res.session
-		}
 		o.mu.Unlock()
-		if learned {
-			if err := o.writeAttach(); err != nil {
-				fmt.Fprintln(os.Stderr, "agentbus: attach file:", err)
-			}
-		}
 		if res.err != nil { // opencode's own error message beats "exit status 1"
 			err = res.err
 		}
 		o.events <- Event{Kind: TurnEnd, Text: res.final, Err: err}
 	}()
 	return nil
+}
+
+// learnSession records the session opencode created and rewrites the
+// attach file with it; later reports of a session change nothing.
+func (o *Opencode) learnSession(id string) {
+	o.mu.Lock()
+	learned := o.session == "" && o.server != nil // not after Stop removed the file
+	if learned {
+		o.session = id
+	}
+	o.mu.Unlock()
+	if learned {
+		if err := o.writeAttach(); err != nil {
+			fmt.Fprintln(os.Stderr, "agentbus: attach file:", err)
+		}
+	}
 }
 
 func (o *Opencode) Stop() error {
@@ -220,7 +229,9 @@ type turnResult struct {
 }
 
 // parseOpencodeJSON reads `opencode run --format json` lines.
-func parseOpencodeJSON(r io.Reader) turnResult {
+// onSession, if set, is called once with the session id as soon as a line
+// reports it, while the turn is still running.
+func parseOpencodeJSON(r io.Reader, onSession func(string)) turnResult {
 	var (
 		res     turnResult
 		lastMsg string
@@ -246,6 +257,9 @@ func parseOpencodeJSON(r io.Reader) turnResult {
 		}
 		if res.session == "" && line.SessionID != "" {
 			res.session = line.SessionID
+			if onSession != nil {
+				onSession(res.session)
+			}
 		}
 		switch line.Type {
 		case "text":

@@ -23,6 +23,10 @@ func TestLoadAndValidate(t *testing.T) {
 		"empty check":        strings.Replace(ok, `["nix","flake","check"]`, `[]`, 1),
 		"bad profile name":   strings.Replace(ok, `"oc"`, `"a/b"`, 1),
 		"zero limit":         strings.Replace(ok, `"max_workers":2`, `"max_workers":0`, 1),
+		"panes":              strings.Replace(ok, `"limits"`, `"panes":{"open":["/usr/local/bin/rex","run","--json","--"],"close":["/usr/local/bin/rex","block","close","{pane}"],"pane_json":"block_ids.0"},"limits"`, 1),
+		"panes relative":     strings.Replace(ok, `"limits"`, `"panes":{"open":["bin/rex","run"]},"limits"`, 1),
+		"panes in PATH":      strings.Replace(ok, `"limits"`, `"panes":{"open":["rex","run"]},"limits"`, 1),
+		"panes close only":   strings.Replace(ok, `"limits"`, `"panes":{"close":["/bin/x"]},"limits"`, 1),
 	}
 	for name, js := range cases {
 		p := filepath.Join(t.TempDir(), "c.json")
@@ -33,7 +37,7 @@ func TestLoadAndValidate(t *testing.T) {
 		if err == nil {
 			err = c.Finish()
 		}
-		if valid := name == "ok" || name == "check wrapper only" || name == "repo defaults cwd"; (err == nil) != valid {
+		if valid := name == "ok" || name == "check wrapper only" || name == "repo defaults cwd" || name == "panes" || name == "panes in PATH"; (err == nil) != valid {
 			t.Errorf("%s: err = %v", name, err)
 		}
 		if wd, _ := os.Getwd(); name == "repo defaults cwd" && c.Profiles["oc"].Repo != wd {

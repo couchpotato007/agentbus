@@ -120,6 +120,10 @@ case "$msg" in
 esac
 echo 'not json'
 echo '{"type":"step_start","sessionID":"ses_0fake"}'
+# the session must be published while the turn still runs
+if [ -n "$HOLD" ] && [ ! -e "$HOLD" ]; then
+  while [ ! -e "$HOLD" ]; do sleep 0.02; done
+fi
 echo '{"type":"text","sessionID":"ses_0fake","part":{"messageID":"m1","text":"thinking"}}'
 echo '{"type":"text","part":{"messageID":"m2","text":"echo: "}}'
 printf '{"type":"text","part":{"messageID":"m2","text":"%s"}}\n' "$msg"
@@ -169,7 +173,28 @@ func TestOpencodeAdapter(tt *testing.T) {
 		}
 		return Event{}
 	}
-	ev := turn("--model evil")
+	// turn 1 is held after opencode reported the session: the attach file
+	// must already carry it, so a pane can follow the running turn
+	hold := filepath.Join(dir, "hold")
+	tt.Setenv("HOLD", hold)
+	if err := o.Send(ctx, "--model evil"); err != nil {
+		tt.Fatal(err)
+	}
+	for deadline := time.Now().Add(5 * time.Second); readAttach().Session != "ses_0fake"; {
+		if time.Now().After(deadline) {
+			tt.Fatal("session not published during the first turn")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := os.WriteFile(hold, nil, 0o600); err != nil {
+		tt.Fatal(err)
+	}
+	var ev Event
+	select {
+	case ev = <-o.Events():
+	case <-time.After(5 * time.Second):
+		tt.Fatal("no turn end")
+	}
 	if ev.Kind != TurnEnd || ev.Err != nil || ev.Text != "echo: --model evil" {
 		tt.Fatalf("turn 1 = %+v", ev)
 	}

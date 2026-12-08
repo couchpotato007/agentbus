@@ -95,6 +95,40 @@ into the session. The connection details come from a file the worker can
 write, so `attach` accepts only a loopback `http` URL, a plain password
 and an opencode session id.
 
+### A pane per worker (`agentbus panes`)
+
+Start `agentbus serve` inside rex or tmux and every worker (of a profile
+with `attach`) gets its own pane as soon as its session is up, running
+`agentbus attach`; the pane is closed when the worker exits, and all of them
+when `serve` stops. A pane you close yourself is not reopened; the worker
+keeps running. Started without a terminal (e.g. as a service), `serve` opens
+no panes; then run `agentbus panes` on the host in your terminal instead
+(not both: each would open its own pane).
+
+Nothing has to be configured for rex and tmux: inside rex (`$REX_BLOCK`) or
+tmux (`$TMUX`) it uses the matching preset, `agentbus panes PRESET` picks
+one explicitly: `rex` (a tab per worker), `rex-split` (a split next to the
+focused block) or `tmux` (a split). The terminal's command is looked up in `PATH`, so the
+devShell does not need it. Other terminals: set your own commands in
+`mkAgentbus` (they take precedence over detection):
+
+```nix
+ab.mkAgentbus {
+  profiles = …;
+  panes = {
+    # "<agentbus> attach <id>" is appended; stdout must name the new pane
+    open = [ "wezterm" "cli" "split-pane" "--" ];
+    # pane_json = "block_ids.0";   # if open prints JSON: where the id is
+    close = [ "wezterm" "cli" "kill-pane" "--pane-id" "{pane}" ];   # optional
+  };
+}
+```
+
+`{worker}` is the worker id (`w-3`), `{pane}` the id open printed. The
+commands run with the environment of `agentbus panes` (`REX_SERVER`,
+`TMUX`, …), on the host and never from the daemon, so unlike profile
+executables they may be a command name or a path outside `/nix/store`.
+
 ## Jujutsu
 
 Workers use plain git in their clone; a colocated jj repo works as the
@@ -198,7 +232,7 @@ bot account or a fine-grained token limited to the one repo.
 
 | `ab.…` | |
 |---|---|
-| `mkAgentbus { profiles, limits }` | `agentbus` with the daemon config compiled in. `profiles.<name> = { wrapper; checks ? []; check_wrapper ? agentbus-check; repo ? dir of serve }` |
+| `mkAgentbus { profiles, limits, panes }` | `agentbus` with the daemon config compiled in. `profiles.<name> = { wrapper; checks ? []; check_wrapper ? agentbus-check; attach ? none; repo ? dir of serve }`; `panes ? none` (see `agentbus panes`) |
 | `workerJailOptions` | `$AGENTBUS_HOST_DIR` (set by the daemon) → `/run/agentbus`, `AGENTBUS_SOCK` |
 | `hostReadonly [ paths ]` | read-only binds of host paths (`~` = host home), skipped if missing |
 | `orchestratorJailOptions` | `$XDG_RUNTIME_DIR/agentbus/orchestrator` → `/run/agentbus`, `AGENTBUS_SOCK` |
@@ -247,6 +281,7 @@ nix build         # agentbus with an example opencode profile (packages.opencode
 | checks and git run in the check jail, worker claims ignored | `TestDoneRunsChecks` |
 | checkouts removed only after their commits are imported; uncommitted work kept; no id reuse over an imported branch | `TestRetire`, `TestSpawnLifecycle` |
 | `attach` only connects to a loopback server, with validated password and session | `attach/TestCommand` |
+| `panes` substitutes only daemon worker ids (`w-N`) and well-formed pane ids into the configured commands | `panes/TestLifecycle`, `TestBadPaneIDRejected` |
 
 Caveats: the worker jail has network by default, and `hostReadonly` logins
 are usable from it. All workers share the host's loopback, so their

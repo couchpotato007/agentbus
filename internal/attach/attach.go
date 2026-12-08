@@ -79,3 +79,19 @@ func checkURL(s string) error {
 	}
 	return nil
 }
+
+// Ready reports whether the worker has published a session to attach to.
+// Before its first turn the attach file has only the server: a TUI opened
+// then would start a new, empty session instead of following the worker's.
+func Ready(agentDir string) bool {
+	f, err := os.Open(filepath.Join(agentDir, runner.AttachName))
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var a runner.Attach
+	if json.NewDecoder(io.LimitReader(f, 4096)).Decode(&a) != nil {
+		return false
+	}
+	return sessionRE.MatchString(a.Session)
+}

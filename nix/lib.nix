@@ -1,7 +1,7 @@
 # What a consuming flake uses (inputs.agentbus.lib.${system}):
 #
 #   agentbus                  the binary (put it into jails via extraPkgs)
-#   mkAgentbus { profiles, limits }
+#   mkAgentbus { profiles, limits, panes ? null }
 #                             agentbus with a daemon config baked in: run `agentbus serve`
 #   orchestratorJailOptions   for your jailed Claude: orchestrator socket dir → /run/agentbus
 #   workerJailOptions         for a worker jail: $AGENTBUS_HOST_DIR → /run/agentbus
@@ -111,9 +111,16 @@
   # from the user: `agentbus serve` behaves the same on every machine).
   # profiles.<name> = { wrapper (drv); check_wrapper ? agentbus-check; checks ? [];
   #                     attach ? none (e.g. opencodeAttach); repo ? dir `serve` runs in }
+  # panes ? none: only for terminals without a built-in preset (rex and tmux
+  #   need nothing). `agentbus panes` opens a pane per worker running
+  #   `agentbus attach <id>` and closes it when the worker is gone.
+  #   { open = argv (attach command appended, prints pane id); close ? argv;
+  #   pane_json ? dotted path when open prints JSON }. {worker} = worker id,
+  #   {pane} = pane id; argv[0] a command name (PATH) or absolute path.
   mkAgentbus = {
     profiles,
     limits ? {},
+    panes ? null,
   }: let
     config = pkgs.writeText "agentbus.json" (builtins.toJSON ({
         profiles = lib.mapAttrs (_: p:
@@ -126,7 +133,13 @@
           // lib.optionalAttrs (p ? attach) {attach = lib.getExe p.attach;})
         profiles;
       }
-      // lib.optionalAttrs (limits != {}) {inherit limits;}));
+      // lib.optionalAttrs (limits != {}) {inherit limits;}
+      // lib.optionalAttrs (panes != null) {
+        panes =
+          {open = map toString panes.open;}
+          // lib.optionalAttrs (panes ? close) {close = map toString panes.close;}
+          // lib.optionalAttrs (panes ? pane_json) {inherit (panes) pane_json;};
+      }));
   in
     agentbus.overrideAttrs (old: {
       ldflags = old.ldflags ++ ["-X main.configPath=${config}"];

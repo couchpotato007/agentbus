@@ -46,3 +46,27 @@ func TestCommand(t *testing.T) {
 		}
 	}
 }
+
+func TestReady(t *testing.T) {
+	dir := t.TempDir()
+	write := func(s string) {
+		if err := os.WriteFile(filepath.Join(dir, runner.AttachName), []byte(s), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if Ready(dir) {
+		t.Fatal("ready without attach file")
+	}
+	write(`{"url":"http://127.0.0.1:4242","password":"` + pw + `"}`)
+	if Ready(dir) {
+		t.Fatal("ready before the first turn (no session): the TUI would open an empty session")
+	}
+	write(`{"url":"http://127.0.0.1:4242","password":"` + pw + `","session":"x; rm"}`)
+	if Ready(dir) {
+		t.Fatal("ready with a bad session id")
+	}
+	write(`{"url":"http://127.0.0.1:4242","password":"` + pw + `","session":"ses_0abc"}`)
+	if !Ready(dir) {
+		t.Fatal("not ready with a session")
+	}
+}

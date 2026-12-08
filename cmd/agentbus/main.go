@@ -9,9 +9,12 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -24,6 +27,7 @@ import (
 	"agentbus/internal/daemon"
 	"agentbus/internal/hook"
 	"agentbus/internal/mcp"
+	"agentbus/internal/panes"
 	"agentbus/internal/proto"
 	"agentbus/internal/runner"
 )
@@ -75,6 +79,8 @@ func main() {
 		err = withSock(func(sock string) error { return runWorker(sock, args) })
 	case "attach":
 		err = attachWorker(args)
+	case "panes":
+		err = runPanes(args)
 	default:
 		spec, ok := cmds[name]
 		if !ok {
@@ -88,7 +94,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: agentbus serve | mcp orchestrator|worker | stop-hook |\n       run -adapter NAME [-- CMD...] | attach WORKER | <command> [args]")
+	fmt.Fprintln(os.Stderr, "usage: agentbus serve | mcp orchestrator|worker | stop-hook |\n       run -adapter NAME [-- CMD...] | attach WORKER | panes [rex|rex-split|tmux] | <command> [args]")
 	names := make([]string, 0, len(cmds))
 	for n := range cmds {
 		names = append(names, n)
@@ -128,7 +134,21 @@ func serve(argv []string) error {
 	log.Printf("work root: %s", cfg.WorkRoot)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// Started inside rex or tmux (or with mkAgentbus { panes }): a pane per
+	// worker, closed again on shutdown. As a service, without a terminal: none.
+	panesDone := make(chan struct{})
+	if term, name := paneTerminal(cfg); name != "" {
+		go func() {
+			defer close(panesDone)
+			if err := watchPanes(ctx, cfg, term, name, d.SocketPath(daemon.OrchestratorID)); err != nil {
+				log.Printf("panes: %v", err)
+			}
+		}()
+	} else {
+		close(panesDone)
+	}
 	<-ctx.Done()
+	<-panesDone
 	return d.Close()
 }
 
@@ -207,21 +227,14 @@ func attachWorker(argv []string) error {
 	if len(argv) != 1 {
 		return errors.New("usage: agentbus attach WORKER_ID")
 	}
-	if configPath == "" {
-		return errors.New("attach needs the agentbus built by mkAgentbus (run it on the host)")
-	}
-	cfg, err := config.Load(configPath)
+	cfg, err := hostConfig("attach")
 	if err != nil {
 		return err
 	}
-	if err := cfg.Finish(); err != nil {
-		return err
-	}
 	var ws proto.WorkersResult
-	err = withSock(func(sock string) error {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		return proto.Call(ctx, sock, proto.OpListWorkers, nil, &ws)
+	err = withSock(func(sock string) (err error) {
+		ws, err = listWorkers(context.Background(), sock)
+		return err
 	})
 	if err != nil {
 		return err
@@ -241,6 +254,117 @@ func attachWorker(argv []string) error {
 		return syscall.Exec(args[0], args, append(checks.Env(), env...))
 	}
 	return fmt.Errorf("no running worker %q", argv[0])
+}
+
+// hostConfig loads the compiled-in daemon config for a host-side command.
+func hostConfig(cmd string) (config.Config, error) {
+	if configPath == "" {
+		return config.Config{}, fmt.Errorf("%s needs the agentbus built by mkAgentbus (run it on the host)", cmd)
+	}
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		return cfg, err
+	}
+	return cfg, cfg.Finish()
+}
+
+func listWorkers(ctx context.Context, sock string) (proto.WorkersResult, error) {
+	var ws proto.WorkersResult
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	err := proto.Call(ctx, sock, proto.OpListWorkers, nil, &ws)
+	return ws, err
+}
+
+// runPanes is watchPanes on its own, for a daemon that runs elsewhere (e.g.
+// as a service) or was started outside the terminal: `agentbus panes` in
+// rex or tmux, or `agentbus panes PRESET`. Run it inside the terminal the
+// panes belong to. Do not run it next to a `serve` that already does it.
+func runPanes(argv []string) error {
+	names := slices.Sorted(maps.Keys(panes.Presets))
+	usage := fmt.Errorf("usage: agentbus panes [%s]", strings.Join(names, "|"))
+	if len(argv) > 1 {
+		return usage
+	}
+	cfg, err := hostConfig("panes")
+	if err != nil {
+		return err
+	}
+	term, name := paneTerminal(cfg)
+	if len(argv) == 1 {
+		p, ok := panes.Presets[argv[0]]
+		if !ok {
+			return usage
+		}
+		term, name = p, argv[0]
+	}
+	if name == "" {
+		return fmt.Errorf("not inside %s: name the terminal (%v) or set mkAgentbus { panes }", strings.Join(names, " or "), usage)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return withSock(func(sock string) error { return watchPanes(ctx, cfg, term, name, sock) })
+}
+
+// paneTerminal returns the configured pane commands (mkAgentbus { panes }),
+// else the preset for the terminal this process runs in; name is "" if
+// there is neither.
+func paneTerminal(cfg config.Config) (term config.Panes, name string) {
+	if len(cfg.Panes.Open) > 0 {
+		return cfg.Panes, "mkAgentbus panes"
+	}
+	name = panes.Detect(os.Getenv)
+	return panes.Presets[name], name
+}
+
+// watchPanes keeps one pane per attachable worker until ctx ends, then
+// closes them: it polls the worker list, opens a pane running `agentbus
+// attach <id>` once the worker's session is published, and closes it when
+// the worker is gone. The pane commands get this process's environment
+// (REX_SERVER, TMUX, …).
+func watchPanes(ctx context.Context, cfg config.Config, term config.Panes, name, sock string) error {
+	if _, err := exec.LookPath(term.Open[0]); err != nil {
+		return err
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	log.Printf("panes: a %s pane per worker", name)
+	m := &panes.Manager{Cfg: term, Attach: []string{self, "attach"}}
+	ready := func(id string) bool { return attach.Ready(filepath.Join(cfg.SocketRoot, id)) }
+	logErrs := func(errs []error) {
+		for _, e := range errs {
+			log.Printf("panes: %v", e)
+		}
+	}
+	var lastErr string
+	for {
+		ws, err := listWorkers(ctx, sock)
+		switch {
+		case ctx.Err() != nil:
+		case err != nil: // daemon restarting: keep the panes, retry
+			if err.Error() != lastErr {
+				log.Printf("panes: list workers: %v", err)
+			}
+			lastErr = err.Error()
+		default:
+			lastErr = ""
+			var alive []string
+			for _, w := range ws.Workers {
+				if p, ok := cfg.Profiles[w.Profile]; ok && p.Attach != "" {
+					alive = append(alive, w.ID)
+				}
+			}
+			logErrs(m.Sync(alive, ready))
+		}
+		select {
+		case <-ctx.Done():
+			logErrs(m.CloseAll())
+			return nil
+		case <-time.After(time.Second):
+		}
+	}
 }
 
 // runWorker drives the agent inside the worker sandbox until it exits.

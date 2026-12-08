@@ -38,11 +38,25 @@ type Profile struct {
 	Attach string `json:"attach,omitempty"`
 }
 
+// Panes configures `agentbus panes`, which opens a terminal pane running
+// `agentbus attach <id>` per worker. These commands run on the host, in the
+// user's terminal session, never from the daemon or an API call: the
+// executable may be a command name (looked up in PATH) or any absolute path,
+// since the terminal is the user's own. In open and close, {worker} is the
+// worker id; in close, {pane} is the pane id that open printed. Without
+// this, `agentbus panes` uses a built-in preset (rex, tmux).
+type Panes struct {
+	Open     []string `json:"open,omitempty"`      // the attach command is appended
+	Close    []string `json:"close,omitempty"`     // optional
+	PaneJSON string   `json:"pane_json,omitempty"` // open prints JSON: dotted path of the id, e.g. block_ids.0
+}
+
 type Config struct {
 	SocketRoot string             `json:"socket_root,omitempty"` // default $XDG_RUNTIME_DIR/agentbus
 	WorkRoot   string             `json:"work_root,omitempty"`   // default $XDG_DATA_HOME/agentbus/work
 	Limits     Limits             `json:"limits"`
 	Profiles   map[string]Profile `json:"profiles"`
+	Panes      Panes              `json:"panes,omitzero"`
 }
 
 var nameRE = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
@@ -130,6 +144,28 @@ func (c *Config) Validate() error {
 			if len(argv) == 0 || argv[0] == "" {
 				return fmt.Errorf("profile %s: empty check command", name)
 			}
+		}
+	}
+	if err := c.Panes.validate(); err != nil {
+		return fmt.Errorf("panes: %w", err)
+	}
+	return nil
+}
+
+func (p Panes) validate() error {
+	if len(p.Open) == 0 {
+		if len(p.Close) != 0 || p.PaneJSON != "" {
+			return fmt.Errorf("close/pane_json without open")
+		}
+		return nil
+	}
+	for _, argv := range [][]string{p.Open, p.Close} {
+		if len(argv) == 0 {
+			continue
+		}
+		bare := argv[0] != "" && !strings.ContainsRune(argv[0], '/') // looked up in PATH
+		if !bare && (!filepath.IsAbs(argv[0]) || filepath.Clean(argv[0]) != argv[0]) {
+			return fmt.Errorf("%q is neither a command name nor a clean absolute path", argv[0])
 		}
 	}
 	return nil
