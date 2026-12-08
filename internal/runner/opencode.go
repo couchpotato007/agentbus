@@ -3,8 +3,6 @@ package runner
 import (
 	"bufio"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,15 +23,18 @@ func New(name string, args []string) (Adapter, error) {
 	}
 }
 
-// Opencode is turn-based: each message is one `opencode run` that continues
-// the same session. The message is passed on stdin, never as an argument.
+// Opencode is turn-based: each message is one `opencode run`. The first turn
+// lets opencode create the session; later turns continue it by the id
+// opencode reported. (Made-up ids are sent to the model provider as session
+// headers and can be refused there.) The message is passed on stdin, never
+// as an argument.
 type Opencode struct {
-	cmd     []string // e.g. opencode run --auto --model p/m
-	session string
-	events  chan Event
+	cmd    []string // e.g. opencode run --auto --model p/m
+	events chan Event
 
-	mu  sync.Mutex
-	cur *exec.Cmd
+	mu      sync.Mutex
+	session string // set from the first turn's output
+	cur     *exec.Cmd
 }
 
 // DefaultOpencodeCmd is used when no command is given after "--".
@@ -46,20 +47,19 @@ func NewOpencode(cmd []string) *Opencode {
 	return &Opencode{cmd: cmd, events: make(chan Event, 1)}
 }
 
-func (o *Opencode) Start(context.Context) error {
-	b := make([]byte, 8)
-	if _, err := rand.Read(b); err != nil {
-		return err
-	}
-	// opencode requires session ids to start with "ses"; --session creates it if missing.
-	o.session = "ses_agentbus_" + hex.EncodeToString(b)
-	return nil
-}
+func (o *Opencode) Start(context.Context) error { return nil }
 
 func (o *Opencode) Events() <-chan Event { return o.events }
 
 func (o *Opencode) Send(ctx context.Context, text string) error {
-	args := append(append([]string(nil), o.cmd[1:]...), "--session", o.session, "--format", "json")
+	o.mu.Lock()
+	session := o.session
+	o.mu.Unlock()
+	args := append([]string(nil), o.cmd[1:]...)
+	if session != "" {
+		args = append(args, "--session", session)
+	}
+	args = append(args, "--format", "json")
 	c := exec.CommandContext(ctx, o.cmd[0], args...)
 	c.Stdin = strings.NewReader(text)
 	c.Stderr = os.Stderr
@@ -74,15 +74,18 @@ func (o *Opencode) Send(ctx context.Context, text string) error {
 	o.cur = c
 	o.mu.Unlock()
 	go func() {
-		final, perr := parseOpencodeJSON(out)
+		res := parseOpencodeJSON(out)
 		err := c.Wait()
 		o.mu.Lock()
 		o.cur = nil
-		o.mu.Unlock()
-		if perr != nil { // opencode's own error message beats "exit status 1"
-			err = perr
+		if o.session == "" && res.session != "" {
+			o.session = res.session
 		}
-		o.events <- Event{Kind: TurnEnd, Text: final, Err: err}
+		o.mu.Unlock()
+		if res.err != nil { // opencode's own error message beats "exit status 1"
+			err = res.err
+		}
+		o.events <- Event{Kind: TurnEnd, Text: res.final, Err: err}
 	}()
 	return nil
 }
@@ -96,10 +99,16 @@ func (o *Opencode) Stop() error {
 	return nil
 }
 
-// parseOpencodeJSON reads `opencode run --format json` lines and returns the
-// text of the last assistant message, or the reported error.
-func parseOpencodeJSON(r io.Reader) (string, error) {
+type turnResult struct {
+	final   string // text of the last assistant message
+	session string // session id opencode reported
+	err     error  // reported error
+}
+
+// parseOpencodeJSON reads `opencode run --format json` lines.
+func parseOpencodeJSON(r io.Reader) turnResult {
 	var (
+		res     turnResult
 		lastMsg string
 		texts   = map[string]*strings.Builder{}
 		errMsg  []string
@@ -108,8 +117,9 @@ func parseOpencodeJSON(r io.Reader) (string, error) {
 	sc.Buffer(make([]byte, 64*1024), 16<<20)
 	for sc.Scan() {
 		var line struct {
-			Type string `json:"type"`
-			Part struct {
+			Type      string `json:"type"`
+			SessionID string `json:"sessionID"`
+			Part      struct {
 				MessageID string `json:"messageID"`
 				Text      string `json:"text"`
 			} `json:"part"`
@@ -119,6 +129,9 @@ func parseOpencodeJSON(r io.Reader) (string, error) {
 		}
 		if json.Unmarshal(sc.Bytes(), &line) != nil {
 			continue
+		}
+		if res.session == "" && line.SessionID != "" {
+			res.session = line.SessionID
 		}
 		switch line.Type {
 		case "text":
@@ -133,12 +146,12 @@ func parseOpencodeJSON(r io.Reader) (string, error) {
 			errMsg = append(errMsg, line.Error.Message)
 		}
 	}
-	var final string
 	if b := texts[lastMsg]; b != nil {
-		final = b.String()
+		res.final = b.String()
 	}
+	res.err = sc.Err()
 	if len(errMsg) > 0 {
-		return final, errors.New(strings.Join(errMsg, "; "))
+		res.err = errors.New(strings.Join(errMsg, "; "))
 	}
-	return final, sc.Err()
+	return res
 }

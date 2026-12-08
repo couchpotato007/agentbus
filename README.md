@@ -45,7 +45,9 @@ leaving their sandbox.
 Events: `question`, `progress`, `done`, `exited`, `timeout`, always as data:
 `{"seq":3,"from":"w-1","type":"question","id":1,"text":"…"}`.
 
-CLI (inside a sandbox, uses `$AGENTBUS_SOCK`): `agentbus spawn|send|answer|wait|pending|workers|stop|ask|report|done|next`.
+CLI: `agentbus spawn|send|answer|wait|pending|workers|stop|ask|report|done|next`. It uses
+`$AGENTBUS_SOCK` (set in every jail), else the host's orchestrator socket
+`$XDG_RUNTIME_DIR/agentbus/orchestrator/bus.sock`, so it works in the devShell as-is.
 
 ## Checks on `done`
 
@@ -81,7 +83,8 @@ you build the jails with jailed-agents and decide their packages and permissions
     # Worker: your opencode jail with the agentbus runner as entry point.
     opencode-worker = ja.makeJailedOpencode {
       name = "opencode-worker";
-      pkg = ab.opencodeRunner;     # or ab.mkOpencodeRunner { args = [ "--auto" "--model" "…" ]; }
+      # set the model: without --model, `opencode run` picks its own default
+      pkg = ab.mkOpencodeRunner { args = [ "--auto" "--model" "opencode/big-pickle" ]; };
       extraPkgs = [ pkgs.go ];     # what the worker may use
       extraJailOptions = ab.workerJailOptions;
       # baseJailOptions = …;       # e.g. without network

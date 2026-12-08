@@ -111,7 +111,8 @@ case "$msg" in
   fail) echo '{"type":"error","error":{"message":"boom"}}'; exit 1 ;;
 esac
 echo 'not json'
-echo '{"type":"text","part":{"messageID":"m1","text":"thinking"}}'
+echo '{"type":"step_start","sessionID":"ses_0fake"}'
+echo '{"type":"text","sessionID":"ses_0fake","part":{"messageID":"m1","text":"thinking"}}'
 echo '{"type":"text","part":{"messageID":"m2","text":"echo: "}}'
 printf '{"type":"text","part":{"messageID":"m2","text":"%s"}}\n' "$msg"
 `
@@ -153,10 +154,9 @@ func TestOpencodeAdapter(tt *testing.T) {
 		tt.Fatal(err)
 	}
 	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
-	if len(lines) != 2 || lines[0] != lines[1] {
-		tt.Fatalf("both turns must use the same args/session:\n%s", b)
-	}
-	if !strings.HasPrefix(lines[0], "run --auto --session ses_agentbus_") || !strings.HasSuffix(lines[0], "--format json") {
-		tt.Fatalf("args = %q (message must not be an argument)", lines[0])
+	// opencode creates the session on the first turn; later turns continue it
+	want := []string{"run --auto --format json", "run --auto --session ses_0fake --format json"}
+	if strings.Join(lines, "\n") != strings.Join(want, "\n") {
+		tt.Fatalf("args per turn = %q, want %q (message must not be an argument)", lines, want)
 	}
 }

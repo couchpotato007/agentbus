@@ -264,3 +264,25 @@ func TestRequeueOnDisconnect(t *testing.T) {
 		t.Fatalf("message lost: %+v", next)
 	}
 }
+
+// Restarting the daemon keeps the orchestrator's directory (same inode), so
+// a sandbox that has it bind-mounted reaches the new daemon.
+func TestRestartKeepsOrchestratorDir(t *testing.T) {
+	cfg := testConfig(t)
+	d1, err := New(cfg)
+	must(t, err)
+	dir := d1.AgentDir(OrchestratorID)
+	before, err := os.Stat(dir)
+	must(t, err)
+	d1.Close()
+	if _, err := os.Stat(d1.SocketPath(OrchestratorID)); !os.IsNotExist(err) {
+		t.Fatalf("socket left after Close: %v", err)
+	}
+	d2 := startDaemon(t, cfg)
+	after, err := os.Stat(dir)
+	must(t, err)
+	if !os.SameFile(before, after) {
+		t.Fatal("orchestrator dir was recreated")
+	}
+	must(t, call(t, d2.SocketPath(OrchestratorID), proto.OpPending, nil, nil))
+}

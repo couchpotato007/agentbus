@@ -11,6 +11,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -126,10 +127,16 @@ func serve(argv []string) error {
 	return d.Close()
 }
 
+// withSock resolves the socket: $AGENTBUS_SOCK (always set inside the jails),
+// else the host's orchestrator socket that `agentbus serve` creates.
 func withSock(f func(sock string) error) error {
 	sock := os.Getenv("AGENTBUS_SOCK")
 	if sock == "" {
-		return errors.New("AGENTBUS_SOCK unset")
+		rt := os.Getenv("XDG_RUNTIME_DIR")
+		if rt == "" {
+			return errors.New("AGENTBUS_SOCK and XDG_RUNTIME_DIR unset")
+		}
+		sock = filepath.Join(rt, "agentbus", daemon.OrchestratorID, daemon.SocketName)
 	}
 	return f(sock)
 }

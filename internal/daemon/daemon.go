@@ -131,13 +131,20 @@ func (d *Daemon) addAgent(id string, role Role) (*agent, error) {
 		return nil, fmt.Errorf("worker limit reached (%d)", d.lim.MaxWorkers)
 	}
 	dir := d.AgentDir(id)
-	if err := os.RemoveAll(dir); err != nil { // stale from a previous run
+	// Reuse an existing directory instead of recreating it: a running sandbox
+	// may have it bind-mounted, and a new inode would leave that mount
+	// pointing at a deleted directory (the orchestrator's survives daemon
+	// restarts). Only the socket inside is replaced.
+	if err := os.Mkdir(dir, 0o700); err != nil && !os.IsExist(err) {
 		return nil, err
 	}
-	if err := os.Mkdir(dir, 0o700); err != nil {
-		return nil, err
+	if st, err := os.Lstat(dir); err != nil || !st.IsDir() {
+		return nil, fmt.Errorf("%s is not a directory", dir)
 	}
 	if err := os.Chmod(dir, 0o700); err != nil {
+		return nil, err
+	}
+	if err := os.Remove(filepath.Join(dir, SocketName)); err != nil && !os.IsNotExist(err) {
 		return nil, err
 	}
 	sock := filepath.Join(dir, SocketName)
@@ -169,7 +176,11 @@ func (d *Daemon) removeAgentLocked(id string) {
 	}
 	delete(d.agents, id)
 	a.ln.Close()
-	os.RemoveAll(a.dir)
+	// The listener removes its socket on Close. A worker's directory goes
+	// with the worker; the orchestrator's stays for its next run.
+	if a.role == RoleWorker {
+		os.RemoveAll(a.dir)
+	}
 }
 
 func (d *Daemon) workerCountLocked() int {

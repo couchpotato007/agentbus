@@ -49,7 +49,8 @@
         # network) with the agentbus runner as entry and the worker socket bound.
         opencode-worker = ja.makeJailedOpencode {
           name = "opencode-worker";
-          pkg = ab.opencodeRunner;
+          # Fixed model: without --model, `opencode run` picks its own default.
+          pkg = ab.mkOpencodeRunner {args = ["--auto" "--model" "opencode/big-pickle"];};
           extraPkgs = devTools;
           env.CGO_ENABLED = "0"; # no C compiler in the jail
           extraJailOptions = ab.workerJailOptions;
@@ -59,7 +60,11 @@
         agentbus-serve = ab.mkAgentbus {
           profiles.opencode = {
             wrapper = opencode-worker;
-            checks = [["nix" "flake" "check"]];
+            # Run by the daemon in the offline check jail, never by the worker
+            # (whose jail has no nix). Only the Go checks: they need nothing
+            # but nixpkgs, whereas `nix flake check` would evaluate every
+            # output and fetch inputs that are not in the store.
+            checks = [["nix" "build" "--no-link" ".#checks.${system}.go-test" ".#checks.${system}.go-vet"]];
           };
         };
       in {
