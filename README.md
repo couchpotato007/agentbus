@@ -171,6 +171,18 @@ nix flake check   # go test + go vet
 nix build         # agentbus with an example opencode profile (packages.opencode-worker)
 ```
 
+## Troubleshooting
+
+**`agentbus: AGENTBUS_SOCK and XDG_RUNTIME_DIR unset` / connection refused.** The client could not find the daemon socket. On the host, `agentbus` uses `$XDG_RUNTIME_DIR/agentbus/orchestrator/bus.sock` (inside a jail it uses `$AGENTBUS_SOCK`). Start `agentbus serve` in the project root before Claude; if it is already running, make sure it runs in the same session (the same `XDG_RUNTIME_DIR`).
+
+**`serve` says "this agentbus has no daemon config".** You ran the plain `agentbus` binary instead of the one built by `mkAgentbus`. The daemon config (profiles, limits) is compiled into the `mkAgentbus` package (`-X main.configPath=…`); use that package in your devShell and run its `agentbus serve`.
+
+**The jailed Claude was started before `agentbus serve`.** The orchestrator socket directory (`$XDG_RUNTIME_DIR/agentbus/orchestrator`) must exist before the jail starts, because the jail bind-mounts it at `/run/agentbus`. Restarting `serve` is fine: the daemon keeps that directory across restarts and only replaces the socket inside it, so an existing jail mount stays valid. If the directory was missing when the jail started, restart the jail after starting `serve`.
+
+**A `done` report has `checks_failed` because a check needs network.** Checks run through the profile's `check_wrapper` (default `ab.agentbus-check`), a jail with no network. A check can therefore only use what is already in the Nix store (for example, `nix` checks need their flake inputs pinned/fetched beforehand). To diagnose, read the `Checks` entries in the report; each entry keeps the command's exit code and output tail.
+
+**`import_error` in the `done` report.** After checks, the daemon bundles the worker's branch inside the check jail and fetches that bundle (plain data, fsck-checked) into the source repo as `agentbus/<ticket>-<worker>`. `import_error` means that fetch failed, so the branch was not imported; the report still contains the diff and check results. The worker checkout and its log (`<worktree>.log`) are still on disk, but **do not `cd` into the checkout on the host** — its `.git` is worker-controlled and a git-aware shell or hook could execute code from it.
+
 ## Security invariants (and their tests)
 
 | invariant | test |
