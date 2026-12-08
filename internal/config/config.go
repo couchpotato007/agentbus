@@ -33,6 +33,9 @@ type Profile struct {
 	// the checkout's git config is worker-controlled and must not run on the host.
 	Checks       [][]string `json:"checks,omitempty"`
 	CheckWrapper string     `json:"check_wrapper"`
+	// Attach, if set, is a jailed TUI client that `agentbus attach` starts on
+	// the host with --server URL --session ID of a running worker.
+	Attach string `json:"attach,omitempty"`
 }
 
 type Config struct {
@@ -117,6 +120,11 @@ func (c *Config) Validate() error {
 		}
 		if err := storePath(p.CheckWrapper); err != nil {
 			return fmt.Errorf("profile %s: check_wrapper: %w", name, err)
+		}
+		if p.Attach != "" {
+			if err := storePath(p.Attach); err != nil {
+				return fmt.Errorf("profile %s: attach: %w", name, err)
+			}
 		}
 		for _, argv := range p.Checks {
 			if len(argv) == 0 || argv[0] == "" {

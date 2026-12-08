@@ -69,7 +69,8 @@ func TestDoneRunsChecks(t *testing.T) {
 	log, err := os.ReadFile(res.Worktree + ".checklog")
 	must(t, err)
 	lines := strings.Split(strings.TrimSpace(string(log)), "\n")
-	if len(lines) != 6 || !strings.Contains(lines[3], " diff ") || !strings.Contains(lines[4], " ls-files ") || !strings.Contains(lines[5], " bundle ") {
+	if len(lines) != 8 || !strings.Contains(lines[3], " diff ") || !strings.Contains(lines[4], " ls-files ") ||
+		!strings.Contains(lines[5], " rev-parse ") || !strings.Contains(lines[6], " status ") || !strings.Contains(lines[7], " bundle ") {
 		t.Errorf("check wrapper calls:\n%s", log)
 	}
 	// the worker's branch was imported into the source repo, commit for commit

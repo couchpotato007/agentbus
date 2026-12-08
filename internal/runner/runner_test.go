@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -105,7 +106,14 @@ func TestAskAnswerRoundTrip(tt *testing.T) {
 }
 
 const fakeOpencode = `#!/bin/sh
-echo "$@" >> "$LOG"
+if [ "$1" = serve ]; then
+  echo "$@ pw=$OPENCODE_PASSWORD" >> "$LOG.serve"
+  echo '{"url":"http://127.0.0.1:4242"}'
+  cat >/dev/null  # runs until stdin closes
+  echo stopped >> "$LOG.serve"
+  exit 0
+fi
+echo "$@ pw=$OPENCODE_PASSWORD" >> "$LOG"
 msg=$(cat)
 case "$msg" in
   fail) echo '{"type":"error","error":{"message":"boom"}}'; exit 1 ;;
@@ -126,9 +134,28 @@ func TestOpencodeAdapter(tt *testing.T) {
 	log := filepath.Join(dir, "log")
 	tt.Setenv("LOG", log)
 	o := NewOpencode([]string{bin, "run", "--auto"})
+	o.AttachFile = filepath.Join(dir, AttachName)
 	ctx := context.Background()
 	if err := o.Start(ctx); err != nil {
 		tt.Fatal(err)
+	}
+	readAttach := func() Attach {
+		var a Attach
+		b, err := os.ReadFile(o.AttachFile)
+		if err != nil {
+			tt.Fatal(err)
+		}
+		if err := json.Unmarshal(b, &a); err != nil {
+			tt.Fatal(err)
+		}
+		if fi, _ := os.Stat(o.AttachFile); fi.Mode().Perm() != 0o600 {
+			tt.Fatalf("attach file mode %v", fi.Mode())
+		}
+		return a
+	}
+	a := readAttach()
+	if a.URL != "http://127.0.0.1:4242" || len(a.Password) < 40 || a.Session != "" {
+		tt.Fatalf("attach after start = %+v", a)
 	}
 	turn := func(msg string) Event {
 		if err := o.Send(ctx, msg); err != nil {
@@ -154,9 +181,22 @@ func TestOpencodeAdapter(tt *testing.T) {
 		tt.Fatal(err)
 	}
 	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
-	// opencode creates the session on the first turn; later turns continue it
-	want := []string{"run --auto --format json", "run --auto --session ses_0fake --format json"}
+	// every turn goes to the worker's server; opencode creates the session on
+	// the first turn, later turns continue it
+	srv, pw := " --server http://127.0.0.1:4242", " pw="+a.Password
+	want := []string{"run --auto" + srv + " --format json" + pw, "run --auto" + srv + " --session ses_0fake --format json" + pw}
 	if strings.Join(lines, "\n") != strings.Join(want, "\n") {
 		tt.Fatalf("args per turn = %q, want %q (message must not be an argument)", lines, want)
+	}
+	if a := readAttach(); a.Session != "ses_0fake" {
+		tt.Fatalf("attach after turn = %+v", a)
+	}
+	o.Stop()
+	if _, err := os.Stat(o.AttachFile); !os.IsNotExist(err) {
+		tt.Fatal("attach file left after Stop")
+	}
+	sv, _ := os.ReadFile(log + ".serve")
+	if got := string(sv); got != "serve --stdio --hostname 127.0.0.1 --port 0"+pw+"\nstopped\n" {
+		tt.Fatalf("server log = %q", got)
 	}
 }

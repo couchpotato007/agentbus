@@ -36,7 +36,7 @@ leaving their sandbox.
 | `send(worker_id, text)` | orchestrator | becomes the worker's next turn |
 | `answer(question_id, text)` | orchestrator | delivered as the asking worker's next turn |
 | `wait_events(timeout_s)` | orchestrator | long-poll; returns and consumes events |
-| `pending` | orchestrator | count + one-line summaries, non-consuming |
+| `pending(timeout_s?)` | orchestrator | count + one-line summaries, non-consuming; with `timeout_s` it first blocks until an event is queued |
 | `list_workers`, `stop_worker(worker_id)` | orchestrator | |
 | `ask_orchestrator(question)` | worker | returns a `question_id` at once: end the turn, the answer is the next message |
 | `report(status, text)`, `done(summary)` | worker | |
@@ -45,7 +45,8 @@ leaving their sandbox.
 Events: `question`, `progress`, `done`, `exited`, `timeout`, always as data:
 `{"seq":3,"from":"w-1","type":"question","id":1,"text":"…"}`.
 
-CLI: `agentbus spawn|send|answer|wait|pending|workers|stop|ask|report|done|next`. It uses
+CLI: `agentbus spawn|send|answer|wait|pending|watch|workers|stop|ask|report|done|next`, plus
+`agentbus attach WORKER` (below). It uses
 `$AGENTBUS_SOCK` (set in every jail), else the host's orchestrator socket
 `$XDG_RUNTIME_DIR/agentbus/orchestrator/bus.sock`, so it works in the devShell as-is.
 
@@ -64,6 +65,46 @@ bundle (plain data, fsck-checked) into the source repo as
 `import_error`). Review it there: **never `cd` into a worker checkout on the
 host** — its `.git` is worker-controlled, and a git-aware shell prompt would
 run git (and e.g. `core.fsmonitor`) in it.
+
+## Cleanup
+
+When a worker exits (or is stopped), the daemon imports any commits made
+since its last `done` the same way and then **removes the checkout**. It
+keeps the checkout, and says so in the `exited` event, if the worker left
+uncommitted changes or the import failed. The log `<checkout>.log` stays.
+Worker ids are never reused while a branch of that name is in your repo,
+so deleting a merged `agentbus/…` branch is up to you.
+
+## Notifications instead of polling
+
+`agentbus watch 600` blocks until an event is queued, prints the
+summary and exits, consuming nothing. The orchestrator MCP server tells
+Claude to run it as a background task after spawning workers: Claude Code
+reports a finished background task to the session, Claude then calls
+`wait_events` and starts the watch again. The Stop hook stays as the
+safety net: Claude cannot end its turn while events are queued.
+
+## Watching a worker (`agentbus attach`)
+
+Each opencode worker runs its own `opencode serve` inside its jail
+(loopback, random port, random password) and every turn talks to it. On
+the host, `agentbus attach w-1` opens opencode's TUI on that session, in
+the profile's `attach` jail (`ab.opencodeAttach`: opencode as a client
+only, fresh home), never directly on the host. You can watch and also type
+into the session. The connection details come from a file the worker can
+write, so `attach` accepts only a loopback `http` URL, a plain password
+and an opencode session id.
+
+## Jujutsu
+
+Workers use plain git in their clone; a colocated jj repo works as the
+source. Workers start from git's `HEAD`, which in a colocated repo is `@-`:
+describe or commit your working copy (`jj commit`) before spawning, or the
+worker will not see it. Imported branches show up as bookmarks
+(`agentbus/T-1-w-1`) at your next `jj` command; review with
+`jj log -r 'trunk()..agentbus/T-1-w-1'` and take them with e.g.
+`jj rebase -b agentbus/T-1-w-1 -d main` (or `jj new main agentbus/T-1-w-1`
+for a merge), then `jj bookmark delete agentbus/T-1-w-1`.
 
 ## Use it in your devShell
 
@@ -97,6 +138,10 @@ you build the jails with jailed-agents and decide their packages and permissions
       pkg = ab.mkOpencodeRunner { args = [ "--auto" "--model" "opencode/big-pickle" ]; };
       configPaths = [ ];
       extraPkgs = [ pkgs.go pkgs.gh pkgs.tea ];   # what the worker may use
+      env = {   # the jail's home is empty: commits need an identity
+        GIT_AUTHOR_NAME = "agentbus worker";   GIT_AUTHOR_EMAIL = "worker@agentbus.invalid";
+        GIT_COMMITTER_NAME = "agentbus worker"; GIT_COMMITTER_EMAIL = "worker@agentbus.invalid";
+      };
       extraJailOptions = ab.workerJailOptions
         # existing host logins, read-only, skipped if not set up
         ++ ab.hostReadonly [
@@ -113,6 +158,7 @@ you build the jails with jailed-agents and decide their packages and permissions
         (ab.mkAgentbus {
           profiles.opencode = {
             wrapper = opencode-worker;
+            attach = ab.opencodeAttach;     # `agentbus attach w-1` opens its TUI
             # run by the daemon in ab.agentbus-check (offline: only what is in the store)
             checks = [ [ "nix" "build" "--no-link" ".#checks.${system}.default" ] ];
           };
@@ -158,6 +204,7 @@ bot account or a fine-grained token limited to the one repo.
 | `orchestratorJailOptions` | `$XDG_RUNTIME_DIR/agentbus/orchestrator` → `/run/agentbus`, `AGENTBUS_SOCK` |
 | `opencodeRunner`, `mkOpencodeRunner { opencode, args }` | worker entry: `agentbus run` + opencode with `agentbus mcp worker` registered |
 | `claudeOrchestrator`, `mkClaudeOrchestrator { claude }` | Claude Code with `--mcp-config` (agentbus) and `--settings` (Stop hook) |
+| `opencodeAttach`, `mkOpencodeAttach { opencode }` | jailed opencode TUI client for `agentbus attach` (`profiles.<n>.attach`) |
 | `agentbus-check` | default check jail: no network, nix daemon access (flake inputs must be in the store) |
 | `agentbus` | the plain binary (no daemon config) |
 
@@ -198,6 +245,9 @@ nix build         # agentbus with an example opencode profile (packages.opencode
 | socket dirs 0700, sockets 0600 | `TestPermissions` |
 | limits: workers, queue length, 1 MiB messages, 512 KiB texts, long-poll cap, answer and check timeouts | `TestLimits`, `TestOversizeRequest`, `TestSizeLimits`, `TestAnswerTimeout`, `TestDoneRunsChecks` |
 | checks and git run in the check jail, worker claims ignored | `TestDoneRunsChecks` |
+| checkouts removed only after their commits are imported; uncommitted work kept; no id reuse over an imported branch | `TestRetire`, `TestSpawnLifecycle` |
+| `attach` only connects to a loopback server, with validated password and session | `attach/TestCommand` |
 
-Caveats: the worker jail shares opencode's config/state dirs with the host
-(as jailed-agents' opencode jail does), and has network by default.
+Caveats: the worker jail has network by default, and `hostReadonly` logins
+are usable from it. All workers share the host's loopback, so their
+opencode servers are protected by their password only.

@@ -20,6 +20,23 @@ func newQueue[T any](max int) *queue[T] {
 	return &queue[T]{max: max, notify: make(chan struct{})}
 }
 
+// waitAny blocks until the queue is non-empty or ctx is done, consuming nothing.
+func (q *queue[T]) waitAny(ctx context.Context) {
+	for {
+		q.mu.Lock()
+		n, ch := len(q.items), q.notify
+		q.mu.Unlock()
+		if n > 0 {
+			return
+		}
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
 func (q *queue[T]) push(v T) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()

@@ -93,3 +93,9 @@ func Import(ctx context.Context, repo, bundle, branch string) error {
 		"--no-write-fetch-head", "--", bundle, "+"+ref+":"+ref)
 	return err
 }
+
+// BranchExists reports whether repo (the trusted source repo) has branch.
+func BranchExists(ctx context.Context, repo, branch string) bool {
+	_, err := git(ctx, repo, "rev-parse", "--verify", "--quiet", "refs/heads/"+branch)
+	return err == nil
+}

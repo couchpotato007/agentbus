@@ -228,6 +228,9 @@ type CheckReport struct {
 	// made in the check jail); ImportError says why that failed.
 	Imported    string `json:"imported,omitempty"`
 	ImportError string `json:"import_error,omitempty"`
+	// Uncommitted: the checkout has changes that are not committed (and so
+	// neither imported nor safe to discard).
+	Uncommitted bool `json:"uncommitted,omitempty"`
 }
 
 type CheckResult struct {

@@ -58,6 +58,11 @@
           env = {
             CGO_ENABLED = "0"; # no C compiler in the jail
             GH_NO_UPDATE_NOTIFIER = "1"; # gh's config is read-only here
+            # the jail's home is empty: commits need an identity
+            GIT_AUTHOR_NAME = "agentbus worker";
+            GIT_AUTHOR_EMAIL = "worker@agentbus.invalid";
+            GIT_COMMITTER_NAME = "agentbus worker";
+            GIT_COMMITTER_EMAIL = "worker@agentbus.invalid";
           };
           extraJailOptions =
             ab.workerJailOptions
@@ -74,6 +79,7 @@
         agentbus-serve = ab.mkAgentbus {
           profiles.opencode = {
             wrapper = opencode-worker;
+            attach = ab.opencodeAttach; # `agentbus attach w-1`: TUI on the worker's session
             # Run by the daemon in the offline check jail, never by the worker
             # (whose jail has no nix). Only the Go checks: they need nothing
             # but nixpkgs, whereas `nix flake check` would evaluate every

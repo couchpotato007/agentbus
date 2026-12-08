@@ -1,11 +1,13 @@
 package daemon
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
 	"os"
 	"os/exec"
+	"sync"
 	"syscall"
 	"time"
 
@@ -17,11 +19,18 @@ import (
 // stopGrace is how long stop_worker waits after SIGTERM before SIGKILL.
 var stopGrace = 10 * time.Second
 
+// retireTimeout bounds the cleanup after a worker exits (git in the check
+// jail, import into the source repo). It does not use the daemon's context,
+// so workers stopped on shutdown are still cleaned up.
+var retireTimeout = 2 * time.Minute
+
 type workerProc struct {
 	profile, ticket, worktree, branch, base string
 	cmd                                     *exec.Cmd
-	done                                    chan struct{} // closed when the process has exited
-	checking                                bool          // checks running (guarded by Daemon.mu)
+	done                                    chan struct{}  // closed when the process has exited
+	checking                                bool           // checks running (guarded by Daemon.mu)
+	imported                                string         // commit last imported into the source repo (Daemon.mu)
+	checks                                  sync.WaitGroup // running done checks; cleanup waits for them
 }
 
 // opSpawn starts the profile's jail wrapper with cwd = a fresh checkout.
@@ -44,7 +53,10 @@ func opSpawn(d *Daemon, _ *agent, raw json.RawMessage) (any, func(), error) {
 	for { // skip ids whose checkout survives from an earlier daemon run
 		d.wseq++
 		id = fmt.Sprintf("w-%d", d.wseq)
-		if _, err := os.Lstat(workspace.Dir(d.cfg.WorkRoot, args.Ticket, id)); os.IsNotExist(err) {
+		// a kept checkout, or a branch imported earlier and not yet deleted,
+		// must not be reused: the import would overwrite that branch
+		_, err := os.Lstat(workspace.Dir(d.cfg.WorkRoot, args.Ticket, id))
+		if os.IsNotExist(err) && !workspace.BranchExists(d.ctx, prof.Repo, workspace.Branch(args.Ticket, id)) {
 			break
 		}
 	}
@@ -102,6 +114,8 @@ func (d *Daemon) supervise(a *agent, p *workerProc) {
 	if err != nil {
 		status = err.Error()
 	}
+	p.checks.Wait()
+	note := d.retire(p)
 	d.mu.Lock()
 	d.removeAgentLocked(a.id)
 	for qid, q := range d.questions {
@@ -111,7 +125,7 @@ func (d *Daemon) supervise(a *agent, p *workerProc) {
 	}
 	d.mu.Unlock()
 	d.emitAlways(proto.Event{From: a.id, Type: proto.EvExited, Status: status,
-		Text: fmt.Sprintf("worktree %s (branch %s), log %s.log", p.worktree, p.branch, p.worktree)})
+		Text: fmt.Sprintf("branch %s: %s; log %s.log", p.branch, note, p.worktree)})
 }
 
 // kill sends SIGTERM to the worker's process group, then SIGKILL after grace.
@@ -193,13 +207,23 @@ func opDone(d *Daemon, a *agent, raw json.RawMessage) (any, func(), error) {
 	prof := d.cfg.Profiles[p.profile]
 	r := checks.Runner{Wrapper: prof.CheckWrapper, Dir: p.worktree, Timeout: time.Duration(d.lim.CheckTimeoutS) * time.Second}
 	d.wg.Add(1)
+	p.checks.Add(1)
 	go func() {
 		defer d.wg.Done()
+		defer p.checks.Done()
 		rep := r.Report(d.ctx, prof.Checks, p.base)
-		if err := d.importBranch(r, prof.Repo, p); err != nil {
+		dirty, err := d.importBranch(d.ctx, r, prof.Repo, p)
+		d.mu.Lock()
+		imported := p.imported != ""
+		d.mu.Unlock()
+		switch {
+		case err != nil:
 			rep.ImportError = err.Error()
-		} else {
+		case imported:
 			rep.Imported = p.branch
+		}
+		if dirty {
+			rep.Uncommitted = true
 		}
 		status := "checks_failed"
 		if rep.Passed {
@@ -214,16 +238,63 @@ func opDone(d *Daemon, a *agent, raw json.RawMessage) (any, func(), error) {
 }
 
 // importBranch brings the worker's branch into the source repo, so nobody
-// has to enter the worker-controlled checkout on the host to get it.
-func (d *Daemon) importBranch(r checks.Runner, repo string, p *workerProc) error {
+// has to enter the worker-controlled checkout on the host to get it. It
+// returns whether the checkout has uncommitted changes (which are not imported).
+func (d *Daemon) importBranch(ctx context.Context, r checks.Runner, repo string, p *workerProc) (dirty bool, err error) {
+	head, dirty, err := r.State(ctx, p.branch)
+	if err != nil {
+		return false, err
+	}
+	d.mu.Lock()
+	done := head == p.imported
+	d.mu.Unlock()
+	if head == p.base || done { // nothing new to import
+		return dirty, nil
+	}
 	f, err := os.CreateTemp(d.cfg.WorkRoot, ".bundle-*")
 	if err != nil {
-		return err
+		return dirty, err
 	}
 	defer os.Remove(f.Name())
 	defer f.Close()
-	if err := r.Bundle(d.ctx, p.branch, f); err != nil {
-		return err
+	if err := r.Bundle(ctx, p.branch, f); err != nil {
+		return dirty, err
 	}
-	return workspace.Import(d.ctx, repo, f.Name(), p.branch)
+	if err := workspace.Import(ctx, repo, f.Name(), p.branch); err != nil {
+		return dirty, err
+	}
+	d.mu.Lock()
+	p.imported = head
+	d.mu.Unlock()
+	return dirty, nil
+}
+
+// retire runs after the worker exited: it imports commits made since the
+// last done and removes the checkout. The checkout is kept if that fails or
+// if it has uncommitted changes, which would otherwise be lost.
+func (d *Daemon) retire(p *workerProc) string {
+	prof, ok := d.cfg.Profiles[p.profile]
+	if !ok {
+		return "checkout kept at " + p.worktree
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), retireTimeout)
+	defer cancel()
+	r := checks.Runner{Wrapper: prof.CheckWrapper, Dir: p.worktree, Timeout: retireTimeout}
+	dirty, err := d.importBranch(ctx, r, prof.Repo, p)
+	switch {
+	case err != nil:
+		return fmt.Sprintf("checkout kept at %s (import failed: %v)", p.worktree, err)
+	case dirty:
+		return fmt.Sprintf("checkout kept at %s (uncommitted changes)", p.worktree)
+	}
+	if err := os.RemoveAll(p.worktree); err != nil {
+		return fmt.Sprintf("checkout %s not removed: %v", p.worktree, err)
+	}
+	d.mu.Lock()
+	imported := p.imported != ""
+	d.mu.Unlock()
+	if !imported {
+		return "no commits; checkout removed"
+	}
+	return "in the source repo; checkout removed"
 }

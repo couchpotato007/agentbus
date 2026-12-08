@@ -111,6 +111,30 @@ func TestWaitEventsBlocksUntilEvent(t *testing.T) {
 	}
 }
 
+// pending with timeout_s (agentbus watch) blocks until an event is queued
+// and consumes nothing.
+func TestPendingWaits(t *testing.T) {
+	d := newTestDaemon(t, config.DefaultLimits)
+	_, err := d.addAgent("w-1", RoleWorker)
+	must(t, err)
+	orch := d.SocketPath(OrchestratorID)
+	start := time.Now()
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		call(t, d.SocketPath("w-1"), proto.OpAsk, proto.AskArgs{Question: "q?"}, nil)
+	}()
+	var pend proto.PendingResult
+	must(t, call(t, orch, proto.OpPending, proto.WaitArgs{TimeoutS: 5}, &pend))
+	if el := time.Since(start); pend.Count != 1 || el < 250*time.Millisecond || el > 4*time.Second {
+		t.Fatalf("pending = %+v after %v", pend, el)
+	}
+	var evs proto.EventsResult
+	must(t, call(t, orch, proto.OpWaitEvents, proto.WaitArgs{TimeoutS: 1}, &evs))
+	if len(evs.Events) != 1 || evs.Events[0].Type != proto.EvQuestion {
+		t.Fatalf("watch consumed the event: %+v", evs)
+	}
+}
+
 func TestWaitEventsTimeout(t *testing.T) {
 	d := newTestDaemon(t, config.DefaultLimits)
 	start := time.Now()

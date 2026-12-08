@@ -18,6 +18,8 @@ import (
 	"syscall"
 	"time"
 
+	"agentbus/internal/attach"
+	"agentbus/internal/checks"
 	"agentbus/internal/config"
 	"agentbus/internal/daemon"
 	"agentbus/internal/hook"
@@ -39,6 +41,7 @@ var cmds = map[string]cmdSpec{
 	"send":    {proto.OpSend, []string{"worker_id", "text"}, "send a message to a worker"},
 	"wait":    {proto.OpWaitEvents, []string{"timeout_s?:int"}, "long-poll for events"},
 	"pending": {proto.OpPending, nil, "count and summarize queued events"},
+	"watch":   {proto.OpPending, []string{"timeout_s:int"}, "block until events are queued, then summarize them (consumes nothing)"},
 	"workers": {proto.OpListWorkers, nil, "list workers"},
 	"report":  {proto.OpReport, []string{"status", "text"}, "report progress"},
 	"done":    {proto.OpDone, []string{"summary"}, "signal completion"},
@@ -70,6 +73,8 @@ func main() {
 		err = withSock(func(sock string) error { return hook.Stop(context.Background(), sock, os.Stdout) })
 	case "run":
 		err = withSock(func(sock string) error { return runWorker(sock, args) })
+	case "attach":
+		err = attachWorker(args)
 	default:
 		spec, ok := cmds[name]
 		if !ok {
@@ -83,7 +88,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: agentbus serve | mcp orchestrator|worker | stop-hook |\n       run -adapter NAME [-- CMD...] | <command> [args]")
+	fmt.Fprintln(os.Stderr, "usage: agentbus serve | mcp orchestrator|worker | stop-hook |\n       run -adapter NAME [-- CMD...] | attach WORKER | <command> [args]")
 	names := make([]string, 0, len(cmds))
 	for n := range cmds {
 		names = append(names, n)
@@ -196,6 +201,48 @@ func call(sock string, spec cmdSpec, argv []string) error {
 	return err
 }
 
+// attachWorker opens the profile's jailed TUI on a running worker's session
+// (host only: it needs the daemon config and the worker's agent directory).
+func attachWorker(argv []string) error {
+	if len(argv) != 1 {
+		return errors.New("usage: agentbus attach WORKER_ID")
+	}
+	if configPath == "" {
+		return errors.New("attach needs the agentbus built by mkAgentbus (run it on the host)")
+	}
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		return err
+	}
+	if err := cfg.Finish(); err != nil {
+		return err
+	}
+	var ws proto.WorkersResult
+	err = withSock(func(sock string) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		return proto.Call(ctx, sock, proto.OpListWorkers, nil, &ws)
+	})
+	if err != nil {
+		return err
+	}
+	for _, w := range ws.Workers { // only ids the daemon knows: no paths from the command line
+		if w.ID != argv[0] || w.Profile == "" {
+			continue
+		}
+		prof := cfg.Profiles[w.Profile]
+		if prof.Attach == "" {
+			return fmt.Errorf("profile %s has no attach wrapper (set profiles.%s.attach in mkAgentbus)", w.Profile, w.Profile)
+		}
+		args, env, err := attach.Command(prof.Attach, filepath.Join(cfg.SocketRoot, w.ID))
+		if err != nil {
+			return err
+		}
+		return syscall.Exec(args[0], args, append(checks.Env(), env...))
+	}
+	return fmt.Errorf("no running worker %q", argv[0])
+}
+
 // runWorker drives the agent inside the worker sandbox until it exits.
 func runWorker(sock string, argv []string) error {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
@@ -204,6 +251,9 @@ func runWorker(sock string, argv []string) error {
 	a, err := runner.New(*name, fs.Args())
 	if err != nil {
 		return err
+	}
+	if oc, ok := a.(*runner.Opencode); ok { // next to the socket: the host sees it, other workers don't
+		oc.AttachFile = filepath.Join(filepath.Dir(sock), runner.AttachName)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

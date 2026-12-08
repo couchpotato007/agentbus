@@ -129,3 +129,18 @@ func (r Runner) Bundle(ctx context.Context, branch string, out io.Writer) error 
 	}
 	return nil
 }
+
+// State reports, from the check jail, the commit branch points to and
+// whether the checkout has uncommitted changes or untracked files.
+func (r Runner) State(ctx context.Context, branch string) (head string, dirty bool, err error) {
+	git := []string{"git", "-c", "core.fsmonitor=false"}
+	h := r.run(ctx, append(git, "rev-parse", "--verify", "--quiet", "refs/heads/"+branch))
+	if h.Exit != 0 || h.TimedOut {
+		return "", false, fmt.Errorf("git rev-parse %s: exit %d: %s", branch, h.Exit, strings.TrimSpace(h.Output))
+	}
+	s := r.run(ctx, append(git, "status", "--porcelain", "--untracked-files=normal"))
+	if s.Exit != 0 || s.TimedOut {
+		return "", false, fmt.Errorf("git status: exit %d: %s", s.Exit, strings.TrimSpace(s.Output))
+	}
+	return strings.TrimSpace(h.Output), strings.TrimSpace(s.Output) != "", nil
+}

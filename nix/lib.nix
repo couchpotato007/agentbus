@@ -11,6 +11,8 @@
 #   opencodeRunner, mkOpencodeRunner { opencode, args }
 #                             entry for a worker jail: drives opencode turn by turn
 #   agentbus-check            default check jail (no network)
+#   opencodeAttach, mkOpencodeAttach { opencode }
+#                             jailed opencode TUI for `agentbus attach` (profiles.<n>.attach)
 #
 # The worker jails themselves are yours, e.g. jailed-agents' makeJailedOpencode
 # with pkg = opencodeRunner: you choose packages and permissions.
@@ -81,11 +83,34 @@
     baseJailOptions = with jc; [time-zone no-new-session];
   };
 
-  # agentbus with a daemon config baked in (AGENTBUS_CONFIG).
-  # profiles.<name> = { wrapper (drv); check_wrapper ? agentbus-check; checks ? []; repo ? daemon cwd }
+  # The TUI `agentbus attach WORKER` opens on a worker's opencode session:
+  # opencode as a client only (--server URL --session ID, checked by agentbus),
+  # with a fresh home and network for the loopback connection. The session's
+  # tools still run in the worker's jail, not here. The password is read
+  # inside the jail from the worker's attach file (bound read-only), so it
+  # never appears on a command line.
+  mkOpencodeAttach = {opencode ? defaultOpencode}:
+    jailed.makeJailedAgent {
+      name = "agentbus-attach";
+      pkg = pkgs.writeShellApplication {
+        name = "agentbus-attach-entry";
+        runtimeInputs = [opencode pkgs.jq];
+        text = ''
+          OPENCODE_PASSWORD=$(jq -er .password /run/agentbus/attach.json)
+          export OPENCODE_PASSWORD
+          exec opencode "$@"
+        '';
+      };
+      configPaths = [];
+      extraJailOptions = [
+        (jc.ro-bind (jc.noescape "\"$AGENTBUS_ATTACH_FILE\"") "/run/agentbus/attach.json")
+      ];
+    };
+
   # agentbus with the daemon config compiled in (no flag, env var or file
   # from the user: `agentbus serve` behaves the same on every machine).
-  # profiles.<name> = { wrapper (drv); check_wrapper ? agentbus-check; checks ? []; repo ? dir `serve` runs in }
+  # profiles.<name> = { wrapper (drv); check_wrapper ? agentbus-check; checks ? [];
+  #                     attach ? none (e.g. opencodeAttach); repo ? dir `serve` runs in }
   mkAgentbus = {
     profiles,
     limits ? {},
@@ -97,7 +122,8 @@
             check_wrapper = lib.getExe (p.check_wrapper or agentbus-check);
             checks = p.checks or [];
           }
-          // lib.optionalAttrs (p ? repo) {inherit (p) repo;})
+          // lib.optionalAttrs (p ? repo) {inherit (p) repo;}
+          // lib.optionalAttrs (p ? attach) {attach = lib.getExe p.attach;})
         profiles;
       }
       // lib.optionalAttrs (limits != {}) {inherit limits;}));
@@ -136,10 +162,13 @@
   in
     pkgs.writeShellApplication {
       name = "claude";
+      # agentbus on PATH for `agentbus watch` (notification without polling)
+      runtimeInputs = [agentbus];
       text = ''exec ${lib.getExe claude} --mcp-config ${mcp} --settings ${settings} "$@"'';
     };
 in {
-  inherit agentbus mkAgentbus mkOpencodeRunner mkClaudeOrchestrator agentbus-check;
+  inherit agentbus mkAgentbus mkOpencodeRunner mkClaudeOrchestrator mkOpencodeAttach agentbus-check;
+  opencodeAttach = mkOpencodeAttach {};
   opencodeRunner = mkOpencodeRunner {};
   claudeOrchestrator = mkClaudeOrchestrator {};
   orchestratorJailOptions = busPerms "$XDG_RUNTIME_DIR/agentbus/orchestrator";

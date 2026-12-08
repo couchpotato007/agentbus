@@ -117,9 +117,17 @@ func opWaitEvents(d *Daemon, _ *agent, raw json.RawMessage) (any, func(), error)
 	return proto.EventsResult{Events: evs}, func() { d.events.requeue(evs) }, nil
 }
 
+// opPending summarizes queued events without consuming them. With
+// timeout_s it first blocks until at least one is queued (agentbus watch).
 func opPending(d *Daemon, _ *agent, raw json.RawMessage) (any, func(), error) {
-	if _, err := decode[struct{}](raw); err != nil {
+	args, err := decode[proto.WaitArgs](raw)
+	if err != nil {
 		return nil, nil, err
+	}
+	if args.TimeoutS > 0 {
+		ctx, cancel := d.waitCtx(args.TimeoutS)
+		defer cancel()
+		d.events.waitAny(ctx)
 	}
 	evs := d.events.peek()
 	res := proto.PendingResult{Count: len(evs), Summary: []string{}}

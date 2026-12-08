@@ -12,10 +12,15 @@ import (
 	"agentbus/internal/proto"
 )
 
-// The fake wrapper records how it was started, then exits (quick) or waits (sleepy).
+// The fake wrapper records how it was started, then exits (quick), waits
+// (sleepy), commits and exits (commit) or leaves an untracked file (dirty).
 const fakeWrapper = `#!/bin/sh
-printf '%s\n%s\n%s\n%s\n' "$PWD" "$AGENTBUS_HOST_DIR" "$#" "${AGENTBUS_SOCK:-unset}" > "$PWD.info"
-[ "$MODE" = sleepy ] && exec sleep 60
+printf '%s\n%s\n%s\n%s\n%s\n' "$PWD" "$AGENTBUS_HOST_DIR" "$#" "${AGENTBUS_SOCK:-unset}" "$(git branch --show-current)" > "$PWD.info"
+case "$MODE" in
+  sleepy) exec sleep 60 ;;
+  commit) echo f > feature.txt; git add feature.txt; git -c user.name=w -c user.email=w@w commit -q -m feature; exit 0 ;;
+  dirty) echo x > scratch.txt; exit 0 ;;
+esac
 exit 3
 `
 
@@ -44,7 +49,7 @@ func spawnConfig(t *testing.T) config.Config {
 			t.Fatalf("git %v: %v %s", args, err, out)
 		}
 	}
-	for _, mode := range []string{"quick", "sleepy"} {
+	for _, mode := range []string{"quick", "sleepy", "commit", "dirty"} {
 		w := filepath.Join(base, "store", mode)
 		must(t, os.MkdirAll(filepath.Dir(w), 0o755))
 		script := strings.Replace(fakeWrapper, "#!/bin/sh\n", "#!/bin/sh\nMODE="+mode+"\n", 1)
@@ -56,6 +61,8 @@ func spawnConfig(t *testing.T) config.Config {
 	cfg.Profiles = map[string]config.Profile{
 		"quick":  {Wrapper: filepath.Join(base, "store", "quick"), Repo: repo, CheckWrapper: cw},
 		"sleepy": {Wrapper: filepath.Join(base, "store", "sleepy"), Repo: repo, CheckWrapper: cw},
+		"commit": {Wrapper: filepath.Join(base, "store", "commit"), Repo: repo, CheckWrapper: cw},
+		"dirty":  {Wrapper: filepath.Join(base, "store", "dirty"), Repo: repo, CheckWrapper: cw},
 		"checked": {Wrapper: filepath.Join(base, "store", "sleepy"), Repo: repo, CheckWrapper: cw, Checks: [][]string{
 			{"sh", "-c", "pwd; echo ok"},
 			{"sh", "-c", "echo failing; exit 1"},
@@ -122,14 +129,19 @@ func TestSpawnLifecycle(t *testing.T) {
 	info, err := os.ReadFile(wantDir + ".info")
 	must(t, err)
 	got := strings.Split(strings.TrimSpace(string(info)), "\n")
-	want := []string{wantDir, d.AgentDir("w-2"), "0", "unset"}
+	want := []string{wantDir, d.AgentDir("w-2"), "0", "unset", res.Branch}
 	if strings.Join(got, "|") != strings.Join(want, "|") {
-		t.Fatalf("wrapper saw %q, want %q (cwd, host dir, argc, AGENTBUS_SOCK)", got, want)
+		t.Fatalf("wrapper saw %q, want %q (cwd, host dir, argc, AGENTBUS_SOCK, branch)", got, want)
 	}
-	out, err := exec.Command("git", "-C", wantDir, "branch", "--show-current").Output()
-	must(t, err)
-	if strings.TrimSpace(string(out)) != res.Branch {
-		t.Fatalf("branch = %s", out)
+	// no commits: the checkout is removed and no branch is imported
+	if !strings.Contains(e.Text, "no commits; checkout removed") {
+		t.Fatalf("exited text = %q", e.Text)
+	}
+	if _, err := os.Stat(wantDir); !os.IsNotExist(err) {
+		t.Fatalf("checkout of exited worker still exists: %v", err)
+	}
+	if out, err := exec.Command("git", "-C", cfg.Profiles["quick"].Repo, "branch", "--list", "agentbus/*").Output(); err != nil || len(out) != 0 {
+		t.Fatalf("branches in source repo: %q %v", out, err)
 	}
 	if _, err := os.Stat(d.AgentDir("w-2")); !os.IsNotExist(err) {
 		t.Fatalf("socket dir of exited worker still exists: %v", err)
@@ -173,5 +185,42 @@ func TestCloseStopsWorkers(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Close did not stop the worker")
+	}
+}
+
+// After exit, commits are imported and the checkout removed; uncommitted
+// work keeps the checkout. Ids whose branch is in the source repo are skipped.
+func TestRetire(t *testing.T) {
+	cfg := spawnConfig(t)
+	repo := cfg.Profiles["commit"].Repo
+	if out, err := exec.Command("git", "-C", repo, "branch", "agentbus/T-3-w-1").CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	d := startDaemon(t, cfg)
+	orch := d.SocketPath(OrchestratorID)
+
+	var res proto.SpawnResult
+	must(t, call(t, orch, proto.OpSpawnWorker, proto.SpawnArgs{Profile: "commit", Ticket: "T-3"}, &res))
+	if res.WorkerID != "w-2" {
+		t.Fatalf("spawn reused an id whose branch exists: %+v", res)
+	}
+	e := waitFor(t, orch, proto.EvExited)
+	if !strings.Contains(e.Text, "in the source repo; checkout removed") {
+		t.Fatalf("exited text = %q", e.Text)
+	}
+	if _, err := os.Stat(res.Worktree); !os.IsNotExist(err) {
+		t.Fatalf("checkout still exists: %v", err)
+	}
+	if out, err := exec.Command("git", "-C", repo, "show", res.Branch+":feature.txt").Output(); err != nil || string(out) != "f\n" {
+		t.Fatalf("imported branch: %q %v", out, err)
+	}
+
+	must(t, call(t, orch, proto.OpSpawnWorker, proto.SpawnArgs{Profile: "dirty", Ticket: "T-4"}, &res))
+	e = waitFor(t, orch, proto.EvExited)
+	if !strings.Contains(e.Text, "checkout kept") || !strings.Contains(e.Text, "uncommitted") {
+		t.Fatalf("exited text = %q", e.Text)
+	}
+	if _, err := os.Stat(filepath.Join(res.Worktree, "scratch.txt")); err != nil {
+		t.Fatalf("dirty checkout was removed: %v", err)
 	}
 }
