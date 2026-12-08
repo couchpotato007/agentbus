@@ -109,7 +109,7 @@
               ab.agentbus-check
               (ja.makeJailedClaudeCode {
                 pkg = ab.claudeOrchestrator; # claude + agentbus MCP + Stop hook
-                extraPkgs = devTools ++ [ab.agentbus];
+                extraPkgs = devTools ++ [ab.agentbus pkgs.jujutsu];
                 extraReadwriteDirs = ["~/.claude"];
                 env.CGO_ENABLED = "0";
                 # Lets the jailed session run `nix build` / `nix flake check` via the daemon.
