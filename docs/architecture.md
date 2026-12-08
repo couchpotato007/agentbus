@@ -50,7 +50,7 @@ Runs profile checks **inside the check jail wrapper** with `cwd` set to the work
 ### Nix side (brief)
 Defined in `flake.nix` and `nix/lib.nix` (consumed as `inputs.agentbus.lib.<system>`):
 
-- `mkAgentbus {profiles, limits}` builds an `agentbus` binary with a **daemon config baked in** (`AGENTBUS_CONFIG`/compiled via `-X main.configPath=...`), so `agentbus serve` does not read user-provided config files/flags.
+- `mkAgentbus {profiles, limits}` builds an `agentbus` binary with a **daemon config baked in** (compiled via `-X main.configPath=...`), so `agentbus serve` does not read user-provided config files/flags.
 - Jail helpers: `orchestratorJailOptions` binds the orchestrator socket dir into the jail at `/run/agentbus` and sets `AGENTBUS_SOCK`; `workerJailOptions` binds the per-worker host dir at `/run/agentbus` (via `AGENTBUS_HOST_DIR`) and sets `AGENTBUS_SOCK`. `hostReadonly [...]` bind-mounts existing host paths read-only.
 - Check sandbox: `agentbus-check` is the default jailed check runner (no network; can allow Nix when enabled) used by `checks.Runner` through `check_wrapper`.
 
@@ -117,5 +117,3 @@ sequenceDiagram
 - **Policy table is server-side**: `internal/daemon/ops.go` restricts which ops each role may call (orchestrator vs worker). MCP only controls tool listing, not authorization.
 - **Checkouts are clones (not worktrees)** to avoid making the source repo’s `.git` writable from worker-controlled files; this prevents workers from planting hooks/config that could run on the host later (`internal/workspace/workspace.go`).
 - **Git runs only in the check jail/wrapper** for verification and for bundling: `internal/checks` invokes `git` (and check commands) via the configured `check_wrapper`, with `cwd` set to the checkout, and strips `AGENTBUS_*` env vars before running jailed commands. Import into the source repo happens on the host via `git fetch` from a bundle (plain data), not by executing checkout scripts.
-
-α
