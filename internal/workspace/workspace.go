@@ -83,3 +83,13 @@ func git(ctx context.Context, dir string, args ...string) (string, error) {
 	}
 	return strings.TrimSpace(string(out)), nil
 }
+
+// Import fetches branch from bundle into repo as the same branch name,
+// replacing an earlier import. Objects are fsck-checked; the source repo is
+// trusted, so running git in it is fine.
+func Import(ctx context.Context, repo, bundle, branch string) error {
+	ref := "refs/heads/" + branch
+	_, err := git(ctx, repo, "-c", "transfer.fsckObjects=true", "fetch", "--quiet", "--no-tags",
+		"--no-write-fetch-head", "--", bundle, "+"+ref+":"+ref)
+	return err
+}

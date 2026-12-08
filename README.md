@@ -58,6 +58,13 @@ passed along as `text` only. Everything runs through the profile's
 `check_wrapper`, a jail without network: the checkout and its `.git/config`
 are worker-controlled, so neither tests nor git may run on the host.
 
+Then the daemon bundles the worker's branch in the same jail and fetches the
+bundle (plain data, fsck-checked) into the source repo as
+`agentbus/<ticket>-<worker>`; the report says so in `imported` (or
+`import_error`). Review it there: **never `cd` into a worker checkout on the
+host** — its `.git` is worker-controlled, and a git-aware shell prompt would
+run git (and e.g. `core.fsmonitor`) in it.
+
 ## Use it in your devShell
 
 Everything comes from your project's flake: the daemon config (profiles,
@@ -80,13 +87,23 @@ you build the jails with jailed-agents and decide their packages and permissions
     ab = agentbus.lib.${system};
     ja = jailed-agents.lib.${system};
 
-    # Worker: your opencode jail with the agentbus runner as entry point.
-    opencode-worker = ja.makeJailedOpencode {
+    # Worker: a jail with the agentbus runner as entry point. configPaths = []:
+    # opencode keeps its state in the jail's private home instead of sharing
+    # your ~/.config/opencode read-write (makeJailedOpencode would), so a
+    # worker cannot change the config of later workers.
+    opencode-worker = ja.makeJailedAgent {
       name = "opencode-worker";
       # set the model: without --model, `opencode run` picks its own default
       pkg = ab.mkOpencodeRunner { args = [ "--auto" "--model" "opencode/big-pickle" ]; };
-      extraPkgs = [ pkgs.go ];     # what the worker may use
-      extraJailOptions = ab.workerJailOptions;
+      configPaths = [ ];
+      extraPkgs = [ pkgs.go pkgs.gh pkgs.tea ];   # what the worker may use
+      extraJailOptions = ab.workerJailOptions
+        # existing host logins, read-only, skipped if not set up
+        ++ ab.hostReadonly [
+          "~/.local/share/opencode/auth.json"
+          "~/.config/gh"     # works if gh stores its token in hosts.yml (not the keyring)
+          "~/.config/tea"
+        ];
       # baseJailOptions = …;       # e.g. without network
     };
   in {
@@ -96,12 +113,11 @@ you build the jails with jailed-agents and decide their packages and permissions
         (ab.mkAgentbus {
           profiles.opencode = {
             wrapper = opencode-worker;
-            checks = [ [ "nix" "flake" "check" ] ];  # run by the daemon in ab.agentbus-check
+            # run by the daemon in ab.agentbus-check (offline: only what is in the store)
+            checks = [ [ "nix" "build" "--no-link" ".#checks.${system}.default" ] ];
           };
           limits = { max_workers = 4; answer_timeout_s = 1800; };
         })
-
-        ab.agentbus-check   # to export worker results (see below)
 
         # orchestrator: your jailed Claude with the bus
         (ja.makeJailedClaudeCode {
@@ -126,19 +142,19 @@ jailed-claude-code
 and ask Claude, e.g. *"Spawn an opencode worker for ticket T-1: add a --version
 flag. Answer its questions and review the done report."* The worker clones
 the directory `agentbus serve` runs in to
-`$XDG_DATA_HOME/agentbus/work/T-1-w-1` on branch `agentbus/T-1-w-1`. To take
-the result into your repo without running git in the worker's checkout on the host:
+`$XDG_DATA_HOME/agentbus/work/T-1-w-1` on branch `agentbus/T-1-w-1`; after
+`done` that branch is in your repo (`git log -p main..agentbus/T-1-w-1`).
 
-```sh
-cd ~/.local/share/agentbus/work/T-1-w-1
-agentbus-check git bundle create - agentbus/T-1-w-1 > /tmp/T-1.bundle
-cd - && git fetch /tmp/T-1.bundle agentbus/T-1-w-1:review/T-1
-```
+**Logins in the worker.** `hostReadonly` gives the worker your existing gh/tea
+logins: they are your tokens with their full scope, and the worker has
+network. For anything beyond a test, log those tools in with a dedicated
+bot account or a fine-grained token limited to the one repo.
 
 | `ab.…` | |
 |---|---|
 | `mkAgentbus { profiles, limits }` | `agentbus` with the daemon config compiled in. `profiles.<name> = { wrapper; checks ? []; check_wrapper ? agentbus-check; repo ? dir of serve }` |
 | `workerJailOptions` | `$AGENTBUS_HOST_DIR` (set by the daemon) → `/run/agentbus`, `AGENTBUS_SOCK` |
+| `hostReadonly [ paths ]` | read-only binds of host paths (`~` = host home), skipped if missing |
 | `orchestratorJailOptions` | `$XDG_RUNTIME_DIR/agentbus/orchestrator` → `/run/agentbus`, `AGENTBUS_SOCK` |
 | `opencodeRunner`, `mkOpencodeRunner { opencode, args }` | worker entry: `agentbus run` + opencode with `agentbus mcp worker` registered |
 | `claudeOrchestrator`, `mkClaudeOrchestrator { claude }` | Claude Code with `--mcp-config` (agentbus) and `--settings` (Stop hook) |

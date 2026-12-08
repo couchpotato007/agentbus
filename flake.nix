@@ -45,15 +45,29 @@
         ja = inputs.jailed-agents.lib.${system};
 
         # The setup from the README, used for developing agentbus itself.
-        # Worker: jailed-agents' opencode jail (its config paths, packages,
-        # network) with the agentbus runner as entry and the worker socket bound.
-        opencode-worker = ja.makeJailedOpencode {
+        # Worker: a jailed-agents jail (network on) with the agentbus runner as
+        # entry and the worker socket bound. Nothing of the host is shared
+        # read-write: opencode keeps its state in the jail's private home, so
+        # workers cannot change each other's (or your) opencode config.
+        opencode-worker = ja.makeJailedAgent {
           name = "opencode-worker";
           # Fixed model: without --model, `opencode run` picks its own default.
           pkg = ab.mkOpencodeRunner {args = ["--auto" "--model" "opencode/big-pickle"];};
-          extraPkgs = devTools;
-          env.CGO_ENABLED = "0"; # no C compiler in the jail
-          extraJailOptions = ab.workerJailOptions;
+          configPaths = [];
+          extraPkgs = devTools ++ [pkgs.gh pkgs.tea];
+          env = {
+            CGO_ENABLED = "0"; # no C compiler in the jail
+            GH_NO_UPDATE_NOTIFIER = "1"; # gh's config is read-only here
+          };
+          extraJailOptions =
+            ab.workerJailOptions
+            # Your existing logins, read-only and only if set up. These are
+            # your tokens with their full scope, usable over the network.
+            ++ ab.hostReadonly [
+              "~/.local/share/opencode/auth.json" # opencode provider logins
+              "~/.config/gh" # gh (only if the token is in hosts.yml, not the keyring)
+              "~/.config/tea" # tea
+            ];
         };
 
         # Host side: `agentbus serve` with this profile compiled in.

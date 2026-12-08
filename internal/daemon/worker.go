@@ -196,6 +196,11 @@ func opDone(d *Daemon, a *agent, raw json.RawMessage) (any, func(), error) {
 	go func() {
 		defer d.wg.Done()
 		rep := r.Report(d.ctx, prof.Checks, p.base)
+		if err := d.importBranch(r, prof.Repo, p); err != nil {
+			rep.ImportError = err.Error()
+		} else {
+			rep.Imported = p.branch
+		}
 		status := "checks_failed"
 		if rep.Passed {
 			status = "checks_passed"
@@ -206,4 +211,19 @@ func opDone(d *Daemon, a *agent, raw json.RawMessage) (any, func(), error) {
 		d.mu.Unlock()
 	}()
 	return proto.NoteResult{Note: DoneNote}, nil, nil
+}
+
+// importBranch brings the worker's branch into the source repo, so nobody
+// has to enter the worker-controlled checkout on the host to get it.
+func (d *Daemon) importBranch(r checks.Runner, repo string, p *workerProc) error {
+	f, err := os.CreateTemp(d.cfg.WorkRoot, ".bundle-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+	if err := r.Bundle(d.ctx, p.branch, f); err != nil {
+		return err
+	}
+	return workspace.Import(d.ctx, repo, f.Name(), p.branch)
 }

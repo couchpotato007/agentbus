@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -24,6 +25,13 @@ func TestDoneRunsChecks(t *testing.T) {
 	// the "worker" edits a tracked file and adds an untracked one
 	must(t, os.WriteFile(filepath.Join(res.Worktree, "README"), []byte("hello\nworld\n"), 0o644))
 	must(t, os.WriteFile(filepath.Join(res.Worktree, "new.txt"), []byte("x"), 0o644))
+	// ...and commits a new file on its branch
+	must(t, os.WriteFile(filepath.Join(res.Worktree, "feature.txt"), []byte("f\n"), 0o644))
+	for _, args := range [][]string{{"add", "feature.txt"}, {"-c", "user.name=w", "-c", "user.email=w@w", "commit", "-q", "-m", "feature"}} {
+		if out, err := exec.Command("git", append([]string{"-C", res.Worktree}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
 
 	var note proto.NoteResult
 	must(t, call(t, wsock, proto.OpDone, proto.DoneArgs{Summary: "all tests pass"}, &note))
@@ -51,7 +59,7 @@ func TestDoneRunsChecks(t *testing.T) {
 	if c := r.Checks[2]; !c.TimedOut {
 		t.Errorf("check 2 = %+v, want timeout", c)
 	}
-	if !strings.Contains(r.DiffStat, "README | 1 +") {
+	if !strings.Contains(r.DiffStat, "feature.txt | 1 +") || !strings.Contains(r.DiffStat, " README ") || !strings.Contains(r.DiffStat, "2 files changed") {
 		t.Errorf("diff stat = %q", r.DiffStat)
 	}
 	if strings.Join(r.Untracked, ",") != "new.txt" {
@@ -61,8 +69,19 @@ func TestDoneRunsChecks(t *testing.T) {
 	log, err := os.ReadFile(res.Worktree + ".checklog")
 	must(t, err)
 	lines := strings.Split(strings.TrimSpace(string(log)), "\n")
-	if len(lines) != 5 || !strings.Contains(lines[3], " diff ") || !strings.Contains(lines[4], " ls-files ") {
+	if len(lines) != 6 || !strings.Contains(lines[3], " diff ") || !strings.Contains(lines[4], " ls-files ") || !strings.Contains(lines[5], " bundle ") {
 		t.Errorf("check wrapper calls:\n%s", log)
+	}
+	// the worker's branch was imported into the source repo, commit for commit
+	if r.ImportError != "" || r.Imported != res.Branch {
+		t.Fatalf("import: %q %q", r.Imported, r.ImportError)
+	}
+	head, err := exec.Command("git", "-C", res.Worktree, "rev-parse", "HEAD").Output()
+	must(t, err)
+	imported, err := exec.Command("git", "-C", cfg.Profiles["checked"].Repo, "rev-parse", "refs/heads/"+res.Branch).Output()
+	must(t, err)
+	if string(head) != string(imported) {
+		t.Fatalf("imported %s, worker HEAD %s", imported, head)
 	}
 	// done may be called again once the checks are finished
 	must(t, call(t, wsock, proto.OpDone, proto.DoneArgs{Summary: "again"}, nil))

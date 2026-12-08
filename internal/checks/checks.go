@@ -8,6 +8,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
@@ -107,4 +109,23 @@ func (t *tail) String() string {
 		return "…" + t.buf.String()
 	}
 	return t.buf.String()
+}
+
+// Bundle writes a git bundle of branch, created in the check jail, to out.
+// A bundle is plain data: importing it on the host runs nothing from the checkout.
+func (r Runner) Bundle(ctx context.Context, branch string, out io.Writer) error {
+	ctx, cancel := context.WithTimeout(ctx, r.Timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, r.Wrapper, "git", "-c", "core.fsmonitor=false", "bundle", "create", "-", "refs/heads/"+branch)
+	cmd.Dir = r.Dir
+	cmd.Env = Env()
+	var stderr tail
+	cmd.Stdout, cmd.Stderr = out, &stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = 5 * time.Second
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("git bundle: %v: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	return nil
 }

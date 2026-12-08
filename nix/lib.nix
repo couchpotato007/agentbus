@@ -5,6 +5,7 @@
 #                             agentbus with a daemon config baked in: run `agentbus serve`
 #   orchestratorJailOptions   for your jailed Claude: orchestrator socket dir → /run/agentbus
 #   workerJailOptions         for a worker jail: $AGENTBUS_HOST_DIR → /run/agentbus
+#   hostReadonly [ paths ]    jail options: bind host paths read-only, only if they exist
 #   claudeOrchestrator, mkClaudeOrchestrator { claude }
 #                             pkg for your jailed Claude: agentbus MCP + Stop hook via flags
 #   opencodeRunner, mkOpencodeRunner { opencode, args }
@@ -143,4 +144,7 @@ in {
   claudeOrchestrator = mkClaudeOrchestrator {};
   orchestratorJailOptions = busPerms "$XDG_RUNTIME_DIR/agentbus/orchestrator";
   workerJailOptions = busPerms "$AGENTBUS_HOST_DIR";
+  # Read-only binds of host paths, skipped if missing (bwrap --ro-bind-try),
+  # e.g. existing gh/tea logins. `~` is the host home.
+  hostReadonly = map (p: jc.try-readonly (jc.noescape p));
 }

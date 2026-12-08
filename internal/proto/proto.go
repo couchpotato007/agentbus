@@ -224,6 +224,10 @@ type CheckReport struct {
 	Checks    []CheckResult `json:"checks"`
 	DiffStat  string        `json:"diff_stat"`
 	Untracked []string      `json:"untracked,omitempty"`
+	// Imported is the branch now in the source repo (fetched from a bundle
+	// made in the check jail); ImportError says why that failed.
+	Imported    string `json:"imported,omitempty"`
+	ImportError string `json:"import_error,omitempty"`
 }
 
 type CheckResult struct {
